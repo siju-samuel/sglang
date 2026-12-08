@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""SGLang's binding to the Intel gigakernel plugins behind --enable-intel-gigakernel.
+"""SGLang's binding to the Intel megakernel plugins behind --enable-intel-megakernel.
 
 It checks a plugin's spec against the resolved configuration at startup, builds it
 once the model is prepared, and installs the whole-step dispatch on the model. It is
-also the one place a gigakernel reads SGLang's runtime state: the KV pool and the
+also the one place a megakernel reads SGLang's runtime state: the KV pool and the
 attention metadata of the running forward. A spec's build gets a
-``GigakernelBinding`` as ``BuildContext.binding``; a covered forward gets the
-running forward's ``ForwardView`` as ``Step.view``. Everything else a gigakernel
+``MegakernelBinding`` as ``BuildContext.binding``; a covered forward gets the
+running forward's ``ForwardView`` as ``Step.view``. Everything else a megakernel
 touches is the model it replaces, SGLang's kernel ops, and the reads listed below.
 """
 
@@ -26,9 +26,9 @@ from sglang.kernels.plugin_kernels.intel.spec import (
     ENTRY_POINT,
     FLAG,
     BuildContext,
-    BuiltGigakernel,
+    BuiltMegakernel,
     Feature,
-    GigakernelSpec,
+    MegakernelSpec,
     Step,
     find_spec,
     registered_architectures,
@@ -56,7 +56,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Called by a gigakernel, tolerated until offered as data (its contract test pins
+# Called by a megakernel, tolerated until offered as data (its contract test pins
 # both lists).
 TOLERATED_CALLABLES = (
     "ForwardView.attention",  # the attention backend's own forward
@@ -86,7 +86,7 @@ class ForwardView:
         return self._backend.forward
 
 
-class GigakernelBinding:
+class MegakernelBinding:
     """Built at install, before the KV pools exist; read at build or forward. Each
     source is sealed at the first read that finds it; ``assert_live`` (after the
     decode graphs are captured) raises once one was reallocated."""
@@ -108,7 +108,7 @@ class GigakernelBinding:
         for name, sealed in self._sealed.items():
             if _identity(current[name]()) != sealed:
                 raise RuntimeError(
-                    f"gigakernel binding: {name} was reallocated after its first read"
+                    f"megakernel binding: {name} was reallocated after its first read"
                 )
 
     def _seal(self, name: str, value: Any) -> None:
@@ -126,7 +126,7 @@ def _identity(value: Any) -> tuple:
     return (id(value),)
 
 
-PLUGIN_URL = "https://github.com/sgl-project/sgl-intel-giga"
+PLUGIN_URL = "https://github.com/sgl-project/sgl-intel-mega"
 
 # Leave time for peers to abort before the process watchdog fires.
 MAX_DEADLINE_S, MIN_DEADLINE_S = 60.0, 5.0
@@ -215,7 +215,7 @@ def plugin_reasons() -> list[str]:
     """Why the plugin that registers the specs will not load ([] when it will)."""
     if ENTRY_POINT not in {ep.name for ep in entry_points(group=GENERAL_PLUGINS_GROUP)}:
         return [
-            f"the {ENTRY_POINT!r} plugin is not installed; install sgl-intel-giga "
+            f"the {ENTRY_POINT!r} plugin is not installed; install sgl-intel-mega "
             f"({PLUGIN_URL})"
         ]
     allowed = envs.SGLANG_PLUGINS.get()
@@ -224,9 +224,9 @@ def plugin_reasons() -> list[str]:
     return []
 
 
-def gigakernel_disable_reasons(
+def megakernel_disable_reasons(
     *, cfg: Any, hf_config: Any, isa: Optional[str]
-) -> tuple[Optional[GigakernelSpec], list[str]]:
+) -> tuple[Optional[MegakernelSpec], list[str]]:
     """The spec for this model and every reason it cannot serve this configuration."""
     if isa is None:
         return None, ["no XPU is visible"]
@@ -278,7 +278,7 @@ def gigakernel_disable_reasons(
     return spec, reasons
 
 
-def _dtype_reasons(spec: Optional[GigakernelSpec], model_config: Any) -> list[str]:
+def _dtype_reasons(spec: Optional[MegakernelSpec], model_config: Any) -> list[str]:
     # the resolved dtype, which the HF config alone does not give
     dtype = str(model_config.dtype).replace("torch.", "")
     if spec is None or not spec.requires.dtypes or dtype in spec.requires.dtypes:
@@ -286,16 +286,16 @@ def _dtype_reasons(spec: Optional[GigakernelSpec], model_config: Any) -> list[st
     return [f"dtype {dtype!r} is not one of {sorted(spec.requires.dtypes)}"]
 
 
-def handle_intel_gigakernel(server_args: Any) -> None:
+def handle_intel_megakernel(server_args: Any) -> None:
     """Resolution step: fail before the weights load when the flag cannot be served,
     listing every reason."""
     cfg = resolving_view(server_args)
-    if not cfg.enable_intel_gigakernel:
+    if not cfg.enable_intel_megakernel:
         return
     reasons = plugin_reasons()
     if not reasons:
         model_config = model_config_of(server_args)
-        spec, reasons = gigakernel_disable_reasons(
+        spec, reasons = megakernel_disable_reasons(
             cfg=cfg, hf_config=model_config.hf_config, isa=device_isa()
         )
         reasons += _dtype_reasons(spec, model_config)
@@ -316,15 +316,15 @@ def handle_intel_gigakernel(server_args: Any) -> None:
     logger.info("%s: %s on %s", FLAG, spec.name, device_isa())
 
 
-def gigakernel_enabled() -> bool:
-    """Whether this server runs with --enable-intel-gigakernel."""
+def megakernel_enabled() -> bool:
+    """Whether this server runs with --enable-intel-megakernel."""
     # the model loader also runs without a server's config (tools, unit tests)
     if not get_context().is_config_namespace_published("exec"):
         return False
-    return get_exec().kernel.enable_intel_gigakernel
+    return get_exec().kernel.enable_intel_megakernel
 
 
-def install_gigakernel(
+def install_intel_megakernel(
     *,
     model: torch.nn.Module,
     hf_config: PretrainedConfig,
@@ -332,7 +332,7 @@ def install_gigakernel(
     is_draft: bool,
 ) -> None:
     """Build the model's spec and install its forward; runs before KV cache sizing."""
-    if not gigakernel_enabled():
+    if not megakernel_enabled():
         return
     spec = _find_spec_on_every_rank(hf_config=hf_config, is_draft=is_draft)
     if spec is None:
@@ -344,7 +344,7 @@ def install_gigakernel(
     _refuse(_gather_reasons(reasons))
 
     tokens = _tokens_per_request()
-    binding = GigakernelBinding(model=model)
+    binding = MegakernelBinding(model=model)
     context = BuildContext(
         widths=tuple(range(tokens, spec.max_rows + 1, tokens)),
         tokens_per_request=tokens,
@@ -354,9 +354,9 @@ def install_gigakernel(
     start, free_before = time.perf_counter(), torch.xpu.mem_get_info()[0]
     built = spec.build(model, hf_config, context)
     # not setattr: a built object that is an nn.Module must not join the state dict
-    model.__dict__["_gigakernel"] = built
+    model.__dict__["_megakernel"] = built
     # Different widths would leave ranks waiting in different collectives.
-    gigakernel_agree(tuple(built.widths), what=f"widths {spec.name} built")
+    megakernel_agree(tuple(built.widths), what=f"widths {spec.name} built")
     if not built.widths:
         _refuse([f"{spec.name} built no width of {list(context.widths)}"])
     # Captured kernels keep state derived from the weights that updates cannot refresh.
@@ -364,7 +364,7 @@ def install_gigakernel(
         f"Online weight updates are not supported with {FLAG} ({spec.name})"
     )
     logger.info(
-        "Intel gigakernel: active (%s: %s; widths %s; %s numerics; built in %.1f s, "
+        "Intel megakernel: active (%s: %s; widths %s; %s numerics; built in %.1f s, "
         "%.1f MiB; wait deadline %.0f s)",
         spec.name,
         built.summary(),
@@ -380,12 +380,12 @@ def install_gigakernel(
         capture_tail_hooks.append(_CaptureCheck(spec=spec, dispatch=dispatch))
 
 
-def built_gigakernel(model: torch.nn.Module) -> Optional[BuiltGigakernel]:
+def built_megakernel(model: torch.nn.Module) -> Optional[BuiltMegakernel]:
     """The object the spec built for this model, or None."""
-    return model.__dict__.get("_gigakernel")
+    return model.__dict__.get("_megakernel")
 
 
-def gigakernel_agree(value: Any, *, what: str, group: Any = None) -> None:
+def megakernel_agree(value: Any, *, what: str, group: Any = None) -> None:
     """Raise on every rank unless every rank of group (default: the TP group) holds
     the same value; ranks that differ would wait in different collectives."""
     values = _gather_tp(value, group=group)
@@ -398,7 +398,7 @@ def gigakernel_agree(value: Any, *, what: str, group: Any = None) -> None:
 
 def _find_spec_on_every_rank(
     *, hf_config: PretrainedConfig, is_draft: bool
-) -> Optional[GigakernelSpec]:
+) -> Optional[MegakernelSpec]:
     """The spec every rank found; for a draft model, None when no rank has one
     registered; else raise on every rank."""
     archs = hf_config.architectures
@@ -414,7 +414,7 @@ def _find_spec_on_every_rank(
     if not any(is_registered for is_registered, _, _ in lookups):
         if is_draft:
             # A draft model may have no registered spec.
-            logger.info("Intel gigakernel: %s; %s keeps its own forward", why, archs)
+            logger.info("Intel megakernel: %s; %s keeps its own forward", why, archs)
             return None
         # resolution found the target's spec, so the plugin failed to load here
         _refuse(
@@ -440,7 +440,7 @@ def _find_spec_on_every_rank(
 
 
 def _requirement_reasons(
-    *, spec: GigakernelSpec, hf_config: PretrainedConfig
+    *, spec: MegakernelSpec, hf_config: PretrainedConfig
 ) -> list[str]:
     """The spec's requirements this runner can check without the server arguments."""
     req, tp_size = spec.requires, get_parallel().tp_size
@@ -466,7 +466,7 @@ def _requirement_reasons(
 
 
 def _model_disable_reasons(
-    *, spec: GigakernelSpec, model: torch.nn.Module, hf_config: PretrainedConfig
+    *, spec: MegakernelSpec, model: torch.nn.Module, hf_config: PretrainedConfig
 ) -> list[str]:
     """This rank's reasons the loaded model cannot run the spec."""
     reasons = []
@@ -486,10 +486,10 @@ def _model_disable_reasons(
 
 
 class _Dispatch:
-    """The installed forward: covered steps run the built gigakernel."""
+    """The installed forward: covered steps run the built megakernel."""
 
     def __init__(
-        self, *, built: BuiltGigakernel, original: Callable, binding: GigakernelBinding
+        self, *, built: BuiltMegakernel, original: Callable, binding: MegakernelBinding
     ):
         self.built, self.original, self.binding = built, original, binding
         # batch size -> the step planned while capturing its decode graphs; plan reads
@@ -521,10 +521,10 @@ class _Dispatch:
 
 
 class _CaptureCheck:
-    """Once every decode graph is captured, log the ones that run the gigakernel and
+    """Once every decode graph is captured, log the ones that run the megakernel and
     refuse a runner none of whose graphs do."""
 
-    def __init__(self, *, spec: GigakernelSpec, dispatch: _Dispatch):
+    def __init__(self, *, spec: MegakernelSpec, dispatch: _Dispatch):
         self.spec, self.dispatch = spec, dispatch
         self.is_done = False
 
@@ -547,7 +547,7 @@ class _CaptureCheck:
                 f"(batch sizes {sorted(captured)}) runs {self.spec.name}"
             )
         logger.info(
-            "Intel gigakernel: %s runs the decode graphs of batch sizes %s (%d of "
+            "Intel megakernel: %s runs the decode graphs of batch sizes %s (%d of "
             "%d); every other step runs the standard forward",
             self.spec.name,
             routed,

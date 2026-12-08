@@ -1,4 +1,4 @@
-"""CPU checks of the gigakernel install, dispatch and capture check."""
+"""CPU checks of the megakernel install, dispatch and capture check."""
 
 import sys
 import unittest
@@ -11,7 +11,7 @@ from msgspec.structs import replace
 
 from sglang.kernels.plugin_kernels.intel import spec as registry
 from sglang.srt.kernel_plugins.intel import binding
-from sglang.srt.kernel_plugins.intel.binding import GigakernelBinding
+from sglang.srt.kernel_plugins.intel.binding import MegakernelBinding
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -32,7 +32,7 @@ register_cpu_ci(est_time=5, stage="base-a", runner_config="cpu")
 
 
 def install(*, archs=(ARCH,), gathered=None, tokens=1, hooks=None, is_draft=False):
-    """install_gigakernel on an Lm as rank 0 of the published server; gathered maps
+    """install_intel_megakernel on an Lm as rank 0 of the published server; gathered maps
     a gathered value to what the other ranks report, default the same as this rank."""
     lm, hooks = Lm(), [] if hooks is None else hooks
     xpu = SimpleNamespace(gpu_subslice_count=20)
@@ -50,7 +50,7 @@ def install(*, archs=(ARCH,), gathered=None, tokens=1, hooks=None, is_draft=Fals
         patch.object(torch.xpu, "get_device_properties", return_value=xpu),
         patch.object(torch.xpu, "mem_get_info", return_value=(0, 0)),
     ):
-        binding.install_gigakernel(
+        binding.install_intel_megakernel(
             model=lm,
             hf_config=SimpleNamespace(architectures=list(archs)),
             capture_tail_hooks=hooks,
@@ -59,17 +59,17 @@ def install(*, archs=(ARCH,), gathered=None, tokens=1, hooks=None, is_draft=Fals
     return lm
 
 
-class TestGigakernelRuntime(CustomTestCase):
+class TestMegakernelRuntime(CustomTestCase):
     def setUp(self):
         registry_patch = patch.dict(registry._REGISTRY, clear=True)
         registry_patch.start()
         self.addCleanup(registry_patch.stop)
         registry.register(architecture=ARCH, path="_intel_fakes:SPEC")
-        publish(server_args(enable_intel_gigakernel=True), role="test")
+        publish(server_args(enable_intel_megakernel=True), role="test")
         self.addCleanup(reset_context)
         # the running forward's view reads its attention backend, which tests lack
         view_patch = patch.object(
-            GigakernelBinding, "forward_view", return_value="view"
+            MegakernelBinding, "forward_view", return_value="view"
         )
         view_patch.start()
         self.addCleanup(view_patch.stop)
@@ -78,13 +78,13 @@ class TestGigakernelRuntime(CustomTestCase):
         with patch.object(binding, "find_spec", return_value=(spec, "")):
             return install(**kw)
 
-    def test_covered_steps_run_the_gigakernel_and_others_the_forward(self):
+    def test_covered_steps_run_the_megakernel_and_others_the_forward(self):
         lm = install()
-        built = binding.built_gigakernel(lm)
+        built = binding.built_megakernel(lm)
         with patch.object(torch.xpu, "is_current_stream_capturing", return_value=False):
-            self.assertEqual(lm(batch(4).input_ids, None, batch(4)), "gigakernel")
+            self.assertEqual(lm(batch(4).input_ids, None, batch(4)), "megakernel")
             self.assertEqual(lm(batch(6).input_ids, None, batch(6)), "standard")
-        # only a covered step runs the gigakernel, with the running forward's view
+        # only a covered step runs the megakernel, with the running forward's view
         self.assertEqual((built.steps, built.views), ([4], ["view"]))
 
     def test_a_target_without_a_usable_spec_is_refused_and_a_draft_keeps_its_forward(
@@ -99,7 +99,7 @@ class TestGigakernelRuntime(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "built no width"):
             self._install_spec(NO_WIDTH)
         # an empty field accepts any value
-        self.assertIsNotNone(binding.built_gigakernel(self._install_spec(ANY_TP)))
+        self.assertIsNotNone(binding.built_megakernel(self._install_spec(ANY_TP)))
         with self.assertLogs(binding.logger, "INFO") as logs:
             lm = install(archs=["DraftWithoutSpec"], is_draft=True)
         self.assertNotIn("forward", lm.__dict__)
@@ -125,7 +125,7 @@ class TestGigakernelRuntime(CustomTestCase):
         with self.assertRaisesRegex(RuntimeError, "widths fake built differ"):
             install(gathered=fewer_widths_on_rank_1)
 
-    def test_capture_check_refuses_when_no_graph_runs_the_gigakernel(self):
+    def test_capture_check_refuses_when_no_graph_runs_the_megakernel(self):
         def capture(sizes, capture_bs):
             hooks = []
             lm = install(hooks=hooks)

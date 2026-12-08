@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Gigakernel spec contract and the lazy per-architecture registry."""
+"""Megakernel spec contract and the lazy per-architecture registry."""
 
 from __future__ import annotations
 
@@ -13,11 +13,11 @@ if TYPE_CHECKING:
     import torch
 
 # bumped on any breaking change to the contracts in this module
-GIGAKERNEL_API_VERSION = 1
+MEGAKERNEL_API_VERSION = 1
 
 # the sglang.srt.plugins entry point that registers the specs
-ENTRY_POINT = "intel_gigakernel"
-FLAG = "--enable-intel-gigakernel"
+ENTRY_POINT = "intel_megakernel"
+FLAG = "--enable-intel-megakernel"
 
 
 class Feature(enum.Enum):
@@ -96,7 +96,7 @@ class Step(msgspec.Struct, frozen=True):
     view: Any = None
 
 
-class BuiltGigakernel(Protocol):
+class BuiltMegakernel(Protocol):
     """The object a spec's build returns.
 
     SGLang's runtime state reaches a build as BuildContext.binding and a covered
@@ -120,8 +120,8 @@ class BuiltGigakernel(Protocol):
         returning what it does; capturable in an XPU graph."""
 
 
-class GigakernelSpec(msgspec.Struct, frozen=True):
-    """A model-specific plugin contract; build returns its BuiltGigakernel.
+class MegakernelSpec(msgspec.Struct, frozen=True):
+    """A model-specific plugin contract; build returns its BuiltMegakernel.
 
     Argument resolution checks the served model's spec in full. A spec found only
     at load, e.g. for a draft model, is checked there against its ISA, tp_sizes,
@@ -133,8 +133,8 @@ class GigakernelSpec(msgspec.Struct, frozen=True):
     features: frozenset[Feature]  # the refused-by-default features it accepts
     numerics: Numerics
     max_rows: int  # the widest step it covers
-    build: Callable[[torch.nn.Module, Any, BuildContext], BuiltGigakernel]
-    api_version: int  # the GIGAKERNEL_API_VERSION this spec is written against
+    build: Callable[[torch.nn.Module, Any, BuildContext], BuiltMegakernel]
+    api_version: int  # the MEGAKERNEL_API_VERSION this spec is written against
     # (model, hf_config), after load: per-rank checks of the loaded model
     model_disable_reasons: Optional[Callable[[torch.nn.Module, Any], list[str]]] = None
     # (cfg, hf_config), before load: the checks requires cannot state
@@ -149,7 +149,7 @@ def register(*, architecture: str, path: str) -> None:
     """Register a module:attribute spec path from the plugin entry point."""
     if _REGISTRY.get(architecture, path) != path:
         raise ValueError(
-            f"a gigakernel spec for {architecture} is already registered: "
+            f"a megakernel spec for {architecture} is already registered: "
             f"{_REGISTRY[architecture]}"
         )
     _REGISTRY[architecture] = path
@@ -167,7 +167,7 @@ def spec_registered(architectures: Optional[Sequence[str]]) -> bool:
 
 def find_spec(
     *, architectures: Optional[Sequence[str]], isa: Optional[str]
-) -> tuple[Optional[GigakernelSpec], str]:
+) -> tuple[Optional[MegakernelSpec], str]:
     """The compatible spec and an empty reason, or None and a rejection reason."""
     why = []
     for arch in architectures or ():
@@ -181,18 +181,18 @@ def find_spec(
         except Exception as e:
             why.append(f"{path} does not import: {type(e).__name__}: {e}")
             continue
-        if not isinstance(spec, GigakernelSpec):
-            why.append(f"{path} is not a GigakernelSpec")
-        elif spec.api_version != GIGAKERNEL_API_VERSION:
+        if not isinstance(spec, MegakernelSpec):
+            why.append(f"{path} is not a MegakernelSpec")
+        elif spec.api_version != MEGAKERNEL_API_VERSION:
             why.append(
-                f"{path} uses gigakernel API version {spec.api_version}; this "
-                f"SGLang requires version {GIGAKERNEL_API_VERSION}"
+                f"{path} uses megakernel API version {spec.api_version}; this "
+                f"SGLang requires version {MEGAKERNEL_API_VERSION}"
             )
         elif isa not in spec.requires.isas:
             why.append(f"{path} supports {sorted(spec.requires.isas)}, not {isa}")
         else:
             return spec, ""
     return None, "; ".join(why) or (
-        f"no gigakernel spec is registered for {list(architectures or ())} "
+        f"no megakernel spec is registered for {list(architectures or ())} "
         f"(registered: {registered_architectures()})"
     )

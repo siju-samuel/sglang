@@ -1042,7 +1042,7 @@ def main(server_args, bench_args):
     declare_resolution(
         server_args, "benchmark.one_batch", cuda_graph_config=graph_config
     )
-    # resolution checks plugin-backed flags (e.g. --enable-intel-gigakernel)
+    # resolution checks plugin-backed flags (e.g. --enable-intel-megakernel)
     load_plugins()
     server_args.resolve_once()
     cfg = resolving_view(server_args)

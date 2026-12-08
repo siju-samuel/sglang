@@ -1,4 +1,4 @@
-"""CPU checks of the gigakernel binding: the view is the running forward's attention
+"""CPU checks of the megakernel binding: the view is the running forward's attention
 backend and KV pool, and a pool replaced after capture is caught."""
 
 import unittest
@@ -24,17 +24,17 @@ def backend(pool):
     )
 
 
-class TestGigakernelBinding(CustomTestCase):
+class TestMegakernelBinding(CustomTestCase):
     def test_the_view_is_the_running_forwards_backend_and_pool(self):
         pool = object()
         with patch(BACKEND, return_value=backend(pool)):
-            view = gb.GigakernelBinding(model=torch.nn.Module()).forward_view()
+            view = gb.MegakernelBinding(model=torch.nn.Module()).forward_view()
         self.assertEqual(view.metadata.page_table, "pages")
         self.assertIs(view.kv_pool, pool)
         self.assertEqual(view.attention(), "attention")
 
     def test_a_replaced_pool_fails_assert_live(self):
-        binding = gb.GigakernelBinding(model=torch.nn.Module())
+        binding = gb.MegakernelBinding(model=torch.nn.Module())
         attn_backend = backend(object())
         with patch(BACKEND, return_value=attn_backend):
             binding.forward_view()

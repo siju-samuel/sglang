@@ -1,4 +1,4 @@
-"""Shared fakes for the gigakernel unit tests: one spec, one model, server arguments."""
+"""Shared fakes for the megakernel unit tests: one spec, one model, server arguments."""
 
 from types import SimpleNamespace
 
@@ -7,7 +7,7 @@ from msgspec.structs import replace
 
 from sglang.kernels.plugin_kernels.intel import spec as registry
 from sglang.kernels.plugin_kernels.intel.spec import (
-    GigakernelSpec,
+    MegakernelSpec,
     Numerics,
     NumericsKind,
     Requirements,
@@ -18,10 +18,10 @@ from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(
-    est_time=0, stage="base-a", runner_config="cpu", disabled="gigakernel test fakes"
+    est_time=0, stage="base-a", runner_config="cpu", disabled="megakernel test fakes"
 )
 
-ARCH, ISA = "FakeGigaForCausalLM", "bmg_g21"
+ARCH, ISA = "FakeMegaForCausalLM", "bmg_g21"
 
 
 class FakeBuilt:
@@ -41,7 +41,7 @@ class FakeBuilt:
     def forward(self, step, original, input_ids, positions, forward_batch, **kw):
         self.steps.append(step.rows)
         self.views.append(step.view)
-        return "gigakernel"
+        return "megakernel"
 
 
 def _build(model, hf_config, context):
@@ -49,14 +49,14 @@ def _build(model, hf_config, context):
     return FakeBuilt(context.widths)
 
 
-SPEC = GigakernelSpec(
+SPEC = MegakernelSpec(
     name="fake",
     requires=Requirements(isas=frozenset({ISA}), tp_sizes=frozenset({4})),
     features=frozenset(),
     numerics=Numerics(kind=NumericsKind.BITWISE),
     max_rows=8,
     build=_build,
-    api_version=registry.GIGAKERNEL_API_VERSION,
+    api_version=registry.MEGAKERNEL_API_VERSION,
 )
 # an empty field accepts any value
 ANY_TP = replace(SPEC, requires=replace(SPEC.requires, tp_sizes=frozenset()))

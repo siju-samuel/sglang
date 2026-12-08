@@ -1,4 +1,4 @@
-"""CPU checks of --enable-intel-gigakernel's startup resolution."""
+"""CPU checks of --enable-intel-megakernel's startup resolution."""
 
 import sys
 import unittest
@@ -13,7 +13,7 @@ from sglang.srt.arg_groups.cuda_graph_hook import parse_cuda_graph_config
 from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.arg_groups.platform_hook import handle_xpu_backends
 from sglang.srt.kernel_plugins.intel import binding
-from sglang.srt.kernel_plugins.intel.binding import gigakernel_disable_reasons
+from sglang.srt.kernel_plugins.intel.binding import megakernel_disable_reasons
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -24,7 +24,7 @@ from _intel_fakes import ARCH, ISA, server_args  # noqa: E402
 register_cpu_ci(est_time=5, stage="base-a", runner_config="cpu")
 
 
-class TestGigakernelGuards(CustomTestCase):
+class TestMegakernelGuards(CustomTestCase):
     def setUp(self):
         registry_patch = patch.dict(registry._REGISTRY, clear=True)
         registry_patch.start()
@@ -32,11 +32,11 @@ class TestGigakernelGuards(CustomTestCase):
 
     def test_a_disabled_flag_looks_nothing_up_and_keeps_the_forward(self):
         with patch.object(binding, "plugin_reasons") as plugin:
-            binding.handle_intel_gigakernel(server_args())
+            binding.handle_intel_megakernel(server_args())
         plugin.assert_not_called()
         model = SimpleNamespace()  # any attribute read would raise
-        with patch.object(binding, "gigakernel_enabled", return_value=False):
-            binding.install_gigakernel(
+        with patch.object(binding, "megakernel_enabled", return_value=False):
+            binding.install_intel_megakernel(
                 model=model, hf_config=None, capture_tail_hooks=[], is_draft=False
             )
         self.assertEqual(vars(model), {})
@@ -47,7 +47,7 @@ class TestGigakernelGuards(CustomTestCase):
         def tp_reasons(path):
             registry._REGISTRY.clear()
             registry.register(architecture=ARCH, path=path)
-            _, reasons = gigakernel_disable_reasons(
+            _, reasons = megakernel_disable_reasons(
                 cfg=server_args(tp_size=8), hf_config=hf_config, isa=ISA
             )
             return [r for r in reasons if "tp_size" in r]
@@ -58,20 +58,20 @@ class TestGigakernelGuards(CustomTestCase):
     def test_another_isa_or_no_xpu_is_refused(self):
         registry.register(architecture=ARCH, path="_intel_fakes:SPEC")
         hf_config = SimpleNamespace(architectures=[ARCH])
-        _, reasons = gigakernel_disable_reasons(
+        _, reasons = megakernel_disable_reasons(
             cfg=server_args(), hf_config=hf_config, isa="pvc"
         )
         self.assertIn("not pvc", "".join(reasons))
-        _, reasons = gigakernel_disable_reasons(
+        _, reasons = megakernel_disable_reasons(
             cfg=server_args(), hf_config=hf_config, isa=None
         )
         self.assertEqual(reasons, ["no XPU is visible"])
 
     def test_another_kernel_plugin_flag_is_named_in_the_same_error(self):
-        args = server_args(enable_intel_gigakernel=True, enable_amd_monokernel=True)
+        args = server_args(enable_intel_megakernel=True, enable_amd_monokernel=True)
         with patch.object(binding, "plugin_reasons", return_value=["not installed"]):
             with self.assertRaisesRegex(ValueError, "not installed(.|\n)*monokernel"):
-                binding.handle_intel_gigakernel(args)
+                binding.handle_intel_megakernel(args)
 
     def test_the_flag_keeps_xpu_decode_graphs_on_unless_a_decode_backend_is_given(self):
         def decode_backend(**kw):
@@ -81,10 +81,10 @@ class TestGigakernelGuards(CustomTestCase):
             return resolution_result(args, "cuda_graph_config").decode.backend
 
         self.assertEqual(decode_backend(), Backend.DISABLED)
-        self.assertEqual(decode_backend(enable_intel_gigakernel=True), Backend.FULL)
+        self.assertEqual(decode_backend(enable_intel_megakernel=True), Backend.FULL)
         self.assertEqual(
             decode_backend(
-                enable_intel_gigakernel=True,
+                enable_intel_megakernel=True,
                 cuda_graph_backend_decode=Backend.DISABLED,
             ),
             Backend.DISABLED,

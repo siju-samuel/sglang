@@ -27,7 +27,7 @@ srt/kernel_plugins/          # SGLang's integration
 | --- | --- | --- |
 | `nvidia/` | `--enable-nvidia-megakernel` | [sgl-nvidia-mega](https://github.com/sgl-project/sgl-nvidia-mega) |
 | `amd/` | `--enable-amd-monokernel` | [sgl-amd-mono](https://github.com/sgl-project/sgl-amd-mono) |
-| `intel/` | `--enable-intel-gigakernel` | [sgl-intel-giga](https://github.com/sgl-project/sgl-intel-giga) |
+| `intel/` | `--enable-intel-megakernel` | [sgl-intel-mega](https://github.com/sgl-project/sgl-intel-mega) |
 
 ## How a plugin runs
 
