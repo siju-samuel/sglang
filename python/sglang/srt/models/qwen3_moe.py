@@ -938,7 +938,13 @@ class Qwen3MoeDecoderLayer(nn.Module):
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
 
         hidden_states = self.mlp(hidden_states, forward_batch)
-        hidden_states = self.ffn_boundary.finish(hidden_states, forward_batch)
+        if getattr(getattr(self.mlp, "experts", None), "kt_output_reduced", False):
+            # The KT TP join already summed the MoE output over the TP ranks.
+            hidden_states = self.ffn_boundary.complete_now(
+                hidden_states, forward_batch, already_reduced=True
+            )
+        else:
+            hidden_states = self.ffn_boundary.finish(hidden_states, forward_batch)
 
         return hidden_states
 

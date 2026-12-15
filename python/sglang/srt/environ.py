@@ -1077,6 +1077,25 @@ class Envs:
     SGLANG_USE_CUDA_MXFP4_DECODE_MOE = EnvBool(False)
     # Manual MoE input row limit (EPv1 and EPv2); 0 leaves it to SGLANG_MORI_RECV_BOUND.
     SGLANG_MORI_MOE_MAX_INPUT_TOKENS = EnvInt(0)
+    # KTransformers hybrid MoE on XPU: a MoE step with at most this many tokens hands its
+    # CPU experts over from GPU kernels through a host-memory mailbox (kt_gi_mailbox)
+    # instead of the host-orchestrated stream bridge, so the step records into a full
+    # graph. 0 keeps the stream bridge for every step.
+    SGLANG_KT_GPU_INITIATED_MAX_TOKENS = EnvInt(0)
+    # Upper bound on the GPU's wait for the CPU experts, in polls of about 1.5 us.
+    SGLANG_KT_GPU_INITIATED_MAX_POLLS = EnvInt(4_000_000)
+    # TP > 1 with GPU-initiated hand-off: fold the MoE output sum into the CPU join
+    # (kt_mc_join) instead of a GPU all-reduce after the layer.
+    SGLANG_KT_ENABLE_TP_JOIN = EnvBool(False)
+    # With SGLANG_KT_ENABLE_TP_JOIN: the GPUs all-reduce their partials while the CPU experts
+    # run, and the host writes only the CPU output into each card (no host reduction).
+    SGLANG_KT_USE_EARLY_ALL_REDUCE = EnvBool(False)
+    # With SGLANG_KT_ENABLE_TP_JOIN (measurement control): today's order, rank 0's hand-off
+    # through the join's proxy, then the GPU all-reduce of the summed partials.
+    SGLANG_KT_USE_TP_JOIN_HANDOFF = EnvBool(False)
+    # Test only, with SGLANG_KT_USE_TP_JOIN_HANDOFF: also all-reduce a copy of the GPU partial
+    # while the CPU experts run and discard it, to time what a concurrent all-reduce costs them.
+    SGLANG_TEST_KT_CONCURRENT_ALL_REDUCE = EnvBool(False)
 
     # ===================================================================
     # AMD, ROCm, and AITER

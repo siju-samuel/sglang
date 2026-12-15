@@ -1,0 +1,1610 @@
+// Multi-card hybrid MoE join for Intel XPU (research prototype).
+//
+// Tensor-parallel ranks (one process and one card each) plus CPU experts. Two ways to finish a MoE layer:
+//
+//   kGi    (today's design): rank 0 hands the layer's tokens to a CPU proxy thread (K1/K2), runs its GPU experts,
+//          waits for the CPU's "done" word in its own device memory and adds the CPU output from host USM (K3/K4).
+//          The caller then all-reduces the per-rank partials on the GPUs (oneCCL or symmetric memory).
+//   kFused (this PoC): every rank publishes its GPU partial to host memory (KP). The CPU proxy of rank 0, which
+//          already runs the CPU experts, sums all partials and its own output, and every rank's proxy writes the
+//          sum and then its "done" word into its own card's memory through the mapped BAR (or into host USM for
+//          the GPU to read, push=false). Each GPU waits on a word in its local memory (KW) and copies the
+//          result (KC). No GPU collective, no GPU-to-GPU traffic, no peer polling.
+//   early_ar (kFused, direct): early reduction. The GPUs all-reduce their partials while the CPU experts run; rank 0's
+//          proxy writes only the CPU output and then a done word into every card's memory through the mapped BAR,
+//          and each GPU waits for the word and adds the CPU output from its own memory (early_add).
+//
+// The proxies of different ranks meet in a POSIX shared-memory segment: rank r's proxy copies rank r's partial into
+// its slot and raises its sequence word; rank 0's proxy writes the sum and raises "yseq". Each proxy runs on the
+// socket of its card (proxy_cpu), so every BAR write goes to the card on the local root port.
+//
+// Work modes (set_work): kServe runs the registered CPU experts (kt-kernel entry points, as in kt_gi_mailbox);
+// kEmpty answers with zeros; kDummy writes a known pattern and spins until dummy_ns has passed (microbenchmark).
+// gen_partial / verify produce and check the same pattern on the GPU, bit-exact, inside graphs too.
+#include <torch/extension.h>
+
+#include <fcntl.h>
+#include <immintrin.h>
+#include <level_zero/ze_api.h>
+#include <pthread.h>
+#include <sched.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <sycl/ext/oneapi/backend/level_zero.hpp>
+#include <sycl/sycl.hpp>
+#include <thread>
+#include <vector>
+
+class McDispatch64;
+class McDispatchVec;
+class McDispatch32;
+class McPublish;
+class McPartialCopy;
+class McPartialPub;
+class McAddGi;
+class McAddGiVec;
+class McWaitFused;
+class McCopyResult;
+class McHiddenAdd;
+class McGen;
+class McVerify;
+
+namespace {
+
+using SysAtomic = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::system,
+                                   sycl::access::address_space::global_space>;
+using DevAtomic = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                                   sycl::access::address_space::global_space>;
+constexpr auto kSys = sycl::memory_scope::system;
+constexpr size_t kPage = 4096;
+constexpr int kMaxWorld = 8;
+constexpr uint32_t kCpuTag = 100;
+
+using Handler = void (*)(void*, int*, int, const int64_t*, const float*, const void*, void*);
+
+enum JoinMode : int { kGi = 0, kFused = 1 };
+enum Work : int { kServe = 0, kEmpty = 1, kDummy = 2 };
+
+// Test pattern: k/64 with |k| <= 128, exact in bf16; differs between sequence numbers, layers and ranks.
+inline float pattern(uint32_t tag, uint32_t layer, uint32_t s, uint32_t i) {
+  uint32_t h = (i * 2654435761u) ^ (s * 40503u + 0x9E37u) ^ (layer * 9973u) ^ (tag * 7919u + 17u);
+  h ^= h >> 13;
+  h *= 0x5bd1e995u;
+  h ^= h >> 15;
+  // Multiples of 1/64 in [-16, 15]/64: any partial sum of up to 9 terms (8 GPU partials + the CPU output) has at most
+  // 8 significant bits, so it is exact in bf16 and the check is bit-exact for every reduction order (ring, tree).
+  return static_cast<float>(static_cast<int>((h >> 8) & 0x1Fu) - 16) * (1.0f / 64.0f);
+}
+inline float bf16_to_f32(uint16_t v) { return sycl::bit_cast<float>(static_cast<uint32_t>(v) << 16); }
+inline uint16_t f32_to_bf16(float f) {
+  uint32_t u = sycl::bit_cast<uint32_t>(f);
+  if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FC0;  // NaN
+  u += 0x7FFFu + ((u >> 16) & 1u);                      // round to nearest even
+  return static_cast<uint16_t>(u >> 16);
+}
+
+struct alignas(64) Line {
+  uint32_t v[16];
+};
+struct ShmHdr {
+  Line magic;
+  Line pseq[kMaxWorld];  // [r].v[0]: last partial sequence of rank r (written by rank r's GPU); v[1] tokens, v[2] layer
+  Line yseq;             // v[0]: last sequence whose sum is in y; v[1]: token count
+  Line exp[kMaxWorld];   // [r]: v[0] ready, v[1] pid, v[2] fd of rank r's mapped device region, v[3] its length / 4 KiB
+};
+constexpr uint32_t kMagic = 0x4D434A32u;  // "MCJ2"
+
+struct Stat {
+  std::atomic<uint64_t> n{0}, ns{0}, mx{0}, over{0};  // over: samples more than 2 us above the running mean
+  void add(uint64_t d) {
+    const uint64_t k = n.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t sum = ns.fetch_add(d, std::memory_order_relaxed);
+    if (d > mx.load(std::memory_order_relaxed)) mx.store(d, std::memory_order_relaxed);
+    if (k > 16 && d > sum / k + 2000) over.fetch_add(1, std::memory_order_relaxed);
+  }
+};
+
+struct Join {
+  sycl::context ctx;
+  int rank = 0, world = 1, mode = kGi;
+  bool cpu_experts = false, push = true;
+  int max_tokens = 0, hidden = 0, topk = 0;
+  size_t slot_bytes = 0;
+  // Host USM, this process.
+  uint32_t* submit = nullptr;  // CPU-expert request sequence (rank 0)
+  int32_t* req = nullptr;      // [0] layer, [1] tokens
+  int64_t* ids = nullptr;
+  float* weights = nullptr;
+  uint16_t* x = nullptr;
+  uint16_t* out = nullptr;     // CPU expert output
+  uint32_t* pseq = nullptr;    // partial sequence published by the GPU
+  int32_t* preq = nullptr;     // [0] layer, [1] tokens of the partial
+  uint16_t* partial = nullptr; // GPU partial, GPU -> CPU
+  uint16_t* res_host = nullptr;  // result in host USM (push=false)
+  uint32_t* stat = nullptr;      // [0] last polls, [1] total polls, [2] timeouts
+  // Device memory mapped into the host: [0, 4 KiB) done word, [4 KiB, ...) result.
+  uint8_t* map = nullptr;
+  uint8_t* devmem = nullptr;
+  size_t map_len = 0;
+  uint32_t* done = nullptr;      // host address (BAR)
+  uint32_t* done_gpu = nullptr;  // device address
+  uint16_t* res_map = nullptr;
+  uint16_t* res_gpu = nullptr;
+  uint32_t* dev = nullptr;  // device counters: [0] submit, [1] polls, [2] timeouts, [3] partial, [4] bad, [5] checked
+  // Shared memory between the ranks' proxies.
+  std::string shm_name;
+  bool shm_owner = false;
+  uint8_t* shm = nullptr;
+  size_t shm_len = 0;
+  ShmHdr* hdr = nullptr;
+  // Direct mode: rank 0 maps every other rank's device region (exported as a dma-buf, fetched with pidfd_getfd), and
+  // rank 0's proxy writes the sum (early_ar: only the CPU output) and the done word into every card.
+  bool direct = false;
+  bool hidden_mode = false;     // direct + reducer: GPUs add the pushed pre-sum and CPU output themselves
+  bool hidden_has_cpu = true;   // rank 0 runs CPU experts (every rank's adder needs to know)
+  bool early_ar = false;        // direct, no host reduction: the GPUs all-reduce their partials during the CPU step;
+                                // the proxy writes only the CPU output and the done words into every card
+  uint8_t* shm_gpu = nullptr;  // the segment as this rank's device addresses it
+  int export_fd = -1;
+  uint8_t* remote_map[kMaxWorld] = {nullptr};  // rank 0: every rank's mapped device region (own included)
+
+  std::mutex mu;
+  std::map<int, std::pair<Handler, void*>> handlers;
+  std::thread proxy;
+  int proxy_cpu = -1;
+  std::atomic<bool> stop{false};
+  std::atomic<int> work{kServe};
+  std::atomic<uint64_t> dummy_ns{0};
+  std::atomic<uint64_t> served{0}, errors{0}, parks{0}, timeouts{0};
+  Stat st_cpu, st_wait_partials, st_reduce, st_push, st_copy, st_wait_y, st_total, st_d1, st_d2, st_d3;
+  bool debug = false;
+  std::vector<uint16_t> scratch, scratch2;
+  // Pre-sum of the GPU partials (rank 0, direct mode): a reducer thread sums them while the CPU experts run.
+  std::thread reducer;
+  int reducer_cpu = -1;
+  std::vector<float> presum;
+  alignas(64) uint32_t presum_seq = 0;
+  Stat st_presum, st_wait_presum;
+  uint64_t spin_ns = 2'000'000;
+  // Gap-only keep-warm (as kt_gi_mailbox, KT_MC_KEEPWARM_CPUS=c0,c1,...): helper threads read one line per 4 KiB page
+  // while the GPU works between two hand-offs, so the uncore does not clock down before the next CPU step.
+  std::atomic<int> keepwarm{0};
+  std::vector<std::thread> helpers;
+  std::atomic<uint64_t> keepwarm_lines{0};
+  std::string stats_file;  // KT_MC_STATS_FILE: a JSON line per idle period (".rankN" appended)
+  uint64_t dumped = 0;
+  // Parallel delivery (early_ar on rank 0, KT_MC_WRITER_CPUS=c1,c2,...): W writer threads share the writes of the CPU
+  // output and the done words with the proxy. Card r belongs to thread r % (W + 1), thread 0 being the proxy; each
+  // thread writes a card's output and then that card's done word, so every card still sees its data and its word from
+  // one core. The proxy publishes wr_seq after the CPU step and waits, before the next CPU step overwrites `out`, until
+  // every writer has finished reading it.
+  struct alignas(64) WrDone {
+    std::atomic<uint32_t> s{0};
+  };
+  std::vector<std::thread> writers;
+  int n_writers = 0;
+  alignas(64) std::atomic<uint32_t> wr_seq{0};
+  std::atomic<int> wr_qlen{0};
+  std::atomic<uint64_t> wr_t0{0};
+  std::unique_ptr<WrDone[]> wr_done;
+  Stat st_wr, st_wr_wait;  // per writer and layer: CPU step end -> its cards' done words; proxy: wait for the writers
+  // Claimed delivery (KT_MC_WRITER_MODE=claim): no fixed card owners. After the CPU step the proxy claims cards 0, 1,
+  // ... and every awake writer claims cards from the other end (one compare-exchange per card and layer, s-1 -> s);
+  // whoever wins writes that card's output and then its done word, so a card still sees both from one core, and a
+  // writer that sleeps through a layer costs nothing but the proxy's serial time for its cards. KT_MC_WRITER_WAIT:
+  // spin (pause), umwait (UMONITOR/UMWAIT on the sequence line, C0.1), or arm: sleep in short naps until the proxy
+  // arms the layer at the start of its CPU step, then umwait for the end of the step.
+  bool wr_claim = false;
+  int wr_wait_mode = 0;  // 0 spin, 1 umwait, 2 arm, 3 predict (arm, then sleep until the predicted end of the step)
+  int wr_nap_us = 20;
+  int wr_margin_us = 15;  // predict: wake this long before the CPU step's predicted end
+  int wr_idle_us = 1000;  // claimed writers, after spin_ns without a layer: sleep this long per check
+  int wr_min_tokens = 2;  // claimed writers take part only from this many tokens on
+  std::atomic<uint64_t> wr_arm_t{0};     // start of the armed CPU step (steady clock ns)
+  std::atomic<uint64_t> wr_tc_ewma{0};   // CPU step duration, moving average (1/8), ns
+  struct alignas(64) CardClaim {
+    std::atomic<uint32_t> s{0};
+  };
+  std::unique_ptr<CardClaim[]> claim, claim_fin;  // per card: last sequence claimed / finished
+  alignas(64) std::atomic<uint32_t> wr_arm{0};
+  std::atomic<uint64_t> wr_cards{0};  // cards the writers delivered (claimed mode)
+  const volatile uint8_t* touch = nullptr;  // stand-in CPU step: buffer streamed while it runs (nullptr: pause spin)
+  size_t touch_len = 0, touch_off = 0;
+  uint64_t touch_sink = 0;
+  // Thread CPU time (pthread_getcpuclockid): reset_stats takes a baseline, stats reports busy cores per role.
+  uint64_t cpu_base_wall = 0, cpu_base_proxy = 0, cpu_base_reducer = 0;
+  std::vector<uint64_t> cpu_base_wr;
+
+  uint16_t* p_slot(int r) const { return reinterpret_cast<uint16_t*>(shm + kPage + static_cast<size_t>(r) * slot_bytes); }
+  uint16_t* y_slot() const { return reinterpret_cast<uint16_t*>(shm + kPage + static_cast<size_t>(world) * slot_bytes); }
+};
+std::vector<std::unique_ptr<Join>> g_joins;
+Join& join(int id) { return *g_joins.at(static_cast<size_t>(id)); }
+
+inline uint64_t now_ns() {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+void dump_stats(Join* m) {
+  const uint64_t served = m->served.load(std::memory_order_relaxed);
+  if (m->stats_file.empty() || served == m->dumped) return;
+  m->dumped = served;
+  FILE* f = std::fopen(m->stats_file.c_str(), "a");
+  if (f == nullptr) return;
+  auto us = [](const Stat& x) { const uint64_t n = x.n.load(); return n ? x.ns.load() / 1e3 / n : 0.0; };
+  std::fprintf(f, "{\"rank\": %d, \"served\": %llu, \"errors\": %llu, \"timeouts\": %llu, \"cpu_us\": %.2f, "
+                  "\"cpu_out_push_us\": %.2f, \"wait_presum_us\": %.2f, \"presum_push_us\": %.2f, \"wait_peers_us\": %.2f, "
+                  "\"copy_us\": %.2f, \"total_us\": %.2f, \"presum_late\": %llu, \"keepwarm_helpers\": %zu, "
+                  "\"wr_wait_us\": %.2f, \"wr_wait_n\": %llu, \"wr_us\": %.2f, \"wr_n\": %llu, \"wr_cards\": %llu}\n",
+               m->rank, (unsigned long long)served, (unsigned long long)m->errors.load(),
+               (unsigned long long)m->timeouts.load(), us(m->st_cpu), us(m->st_reduce), us(m->st_wait_partials),
+               us(m->st_presum), us(m->st_wait_presum), us(m->st_copy), us(m->st_total),
+               (unsigned long long)m->st_wait_partials.over.load(), m->helpers.size(),
+               // cpu_us includes the proxy's wait for the previous layer's claimed writes (wr_wait); the writers'
+               // wr_* count their layers and the cards they delivered (cumulative, like every field here)
+               us(m->st_wr_wait), (unsigned long long)m->st_wr_wait.n.load(), us(m->st_wr),
+               (unsigned long long)m->st_wr.n.load(), (unsigned long long)m->wr_cards.load());
+  std::fclose(f);
+}
+
+// Top-level wait for a new request (any value other than the last one served, as in kt_gi_mailbox): spin, then
+// poll from short sleeps once idle for spin_ns. Returns the new sequence number, 0 on shutdown.
+uint32_t wait_request(Join* m, const uint32_t* w, uint32_t last, uint64_t& last_active) {
+  uint32_t idle = 0;
+  while (!m->stop.load(std::memory_order_relaxed)) {
+    const uint32_t v = __atomic_load_n(w, __ATOMIC_ACQUIRE);
+    if (v != last) return v;
+    _mm_pause();
+    if ((++idle & 0x3FF) == 0 && now_ns() - last_active > m->spin_ns) {
+      m->parks.fetch_add(1, std::memory_order_relaxed);
+      m->keepwarm.store(0, std::memory_order_relaxed);
+      dump_stats(m);
+      timespec ts{0, 100'000};
+      nanosleep(&ts, nullptr);
+    }
+  }
+  return 0;
+}
+// Inner wait (inside a layer): spin; give up after 10 s.
+bool wait_inner(Join* m, const uint32_t* w, uint32_t target) {
+  const uint64_t t0 = now_ns();
+  uint32_t k = 0;
+  while (!m->stop.load(std::memory_order_relaxed)) {
+    if (__atomic_load_n(w, __ATOMIC_ACQUIRE) == target) return true;
+    _mm_pause();
+    if ((++k & 0xFFFF) == 0 && now_ns() - t0 > 10'000'000'000ull) {
+      m->timeouts.fetch_add(1, std::memory_order_relaxed);
+      std::fprintf(stderr, "[kt-mc-join] rank %d: inner wait for %u timed out\n", m->rank, target);
+      return false;
+    }
+  }
+  return false;
+}
+
+inline void prefetch_all(const void* p, size_t bytes) {
+  const char* c = static_cast<const char*>(p);
+  for (size_t off = 0; off < bytes; off += 64) _mm_prefetch(c + off, _MM_HINT_T0);
+}
+
+__attribute__((target("avx512f,avx512bw"))) void reduce_bf16(uint16_t* dst, const uint16_t* const* srcs,
+                                                                         int nsrc, size_t n) {
+  for (int k = 0; k < nsrc; ++k) prefetch_all(srcs[k], n * 2);
+  size_t i = 0;
+  for (; i + 32 <= n; i += 32) {
+    __m512 lo = _mm512_setzero_ps(), hi = _mm512_setzero_ps();
+    for (int k = 0; k < nsrc; ++k) {
+      const __m512i v = _mm512_loadu_si512(reinterpret_cast<const void*>(srcs[k] + i));
+      const __m512i a = _mm512_cvtepu16_epi32(_mm512_castsi512_si256(v));
+      const __m512i b = _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64(v, 1));
+      lo = _mm512_add_ps(lo, _mm512_castsi512_ps(_mm512_slli_epi32(a, 16)));
+      hi = _mm512_add_ps(hi, _mm512_castsi512_ps(_mm512_slli_epi32(b, 16)));
+    }
+    // Round to nearest even in integer arithmetic, bit-identical to the GPU's f32_to_bf16 (NaN aside).
+    const __m512i one = _mm512_set1_epi32(1), bias = _mm512_set1_epi32(0x7FFF);
+    __m512i ul = _mm512_castps_si512(lo), uh = _mm512_castps_si512(hi);
+    ul = _mm512_srli_epi32(_mm512_add_epi32(ul, _mm512_add_epi32(bias, _mm512_and_si512(_mm512_srli_epi32(ul, 16), one))), 16);
+    uh = _mm512_srli_epi32(_mm512_add_epi32(uh, _mm512_add_epi32(bias, _mm512_and_si512(_mm512_srli_epi32(uh, 16), one))), 16);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), _mm512_cvtepi32_epi16(ul));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 16), _mm512_cvtepi32_epi16(uh));
+  }
+  for (; i < n; ++i) {
+    float acc = 0.0f;
+    for (int k = 0; k < nsrc; ++k) acc += bf16_to_f32(srcs[k][i]);
+    dst[i] = f32_to_bf16(acc);
+  }
+}
+
+// presum = sum of bf16 sources, kept in fp32 so the final result is rounded once, as in reduce_bf16.
+__attribute__((target("avx512f,avx512bw"))) void presum_bf16(float* dst, const uint16_t* const* srcs, int nsrc,
+                                                               size_t n) {
+  for (int k = 0; k < nsrc; ++k) prefetch_all(srcs[k], n * 2);
+  size_t i = 0;
+  for (; i + 16 <= n; i += 16) {
+    __m512 acc = _mm512_setzero_ps();
+    for (int k = 0; k < nsrc; ++k) {
+      const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[k] + i));
+      acc = _mm512_add_ps(acc, _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(v), 16)));
+    }
+    _mm512_storeu_ps(dst + i, acc);
+  }
+  for (; i < n; ++i) {
+    float acc = 0.0f;
+    for (int k = 0; k < nsrc; ++k) acc += bf16_to_f32(srcs[k][i]);
+    dst[i] = acc;
+  }
+}
+
+// y = bf16(presum + add), round to nearest even like f32_to_bf16.
+__attribute__((target("avx512f,avx512bw"))) void final_bf16(uint16_t* y, const float* presum, const uint16_t* add,
+                                                              size_t n) {
+  prefetch_all(presum, n * 4);
+  prefetch_all(add, n * 2);
+  const __m512i one = _mm512_set1_epi32(1), bias = _mm512_set1_epi32(0x7FFF);
+  size_t i = 0;
+  for (; i + 16 <= n; i += 16) {
+    __m512 acc = _mm512_loadu_ps(presum + i);
+    if (add != nullptr) {
+      const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(add + i));
+      acc = _mm512_add_ps(acc, _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(v), 16)));
+    }
+    __m512i u = _mm512_castps_si512(acc);
+    u = _mm512_srli_epi32(_mm512_add_epi32(u, _mm512_add_epi32(bias, _mm512_and_si512(_mm512_srli_epi32(u, 16), one))), 16);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(y + i), _mm512_cvtepi32_epi16(u));
+  }
+  for (; i < n; ++i) y[i] = f32_to_bf16(presum[i] + (add != nullptr ? bf16_to_f32(add[i]) : 0.0f));
+}
+
+// KT_MC_VEC_COPY=1: the hand-off's GPU copies over PCIe (dispatch of x into host memory, today's add reading c from
+// host memory) move 16 bytes per work item instead of one BF16 element (default off: the element-wise kernels).
+// KT_MC_VEC_COPY: 16-byte copies in the dispatch kernel and today's add (1), the dispatch kernel only (2), or the
+// add only (3); unset or 0: element-wise.
+const int g_vec_mode = std::getenv("KT_MC_VEC_COPY") != nullptr ? std::atoi(std::getenv("KT_MC_VEC_COPY")) : 0;
+const bool g_vec_disp = g_vec_mode == 1 || g_vec_mode == 2;
+const bool g_vec_add = g_vec_mode == 1 || g_vec_mode == 3;
+
+// KT_MC_PLAIN_STORES=1 (ablation): ordinary cached stores instead of non-temporal ones.
+const bool g_plain_stores = std::getenv("KT_MC_PLAIN_STORES") != nullptr && std::atoi(std::getenv("KT_MC_PLAIN_STORES")) != 0;
+
+__attribute__((target("avx512f"))) void stream_copy(void* dst, const void* src, size_t bytes) {
+  if (g_plain_stores) {
+    std::memcpy(dst, src, bytes);
+    return;
+  }
+  auto* d = static_cast<char*>(dst);
+  const auto* s = static_cast<const char*>(src);
+  size_t i = 0;
+  for (; i + 64 <= bytes; i += 64) _mm512_stream_si512(reinterpret_cast<__m512i*>(d + i), _mm512_loadu_si512(s + i));
+  if (i < bytes) std::memcpy(d + i, s + i, bytes - i);
+}
+
+// Publish the result to this rank's card: payload (BAR stream or host USM), then the done word.
+void deliver(Join* m, const uint16_t* y, size_t elems, uint32_t s) {
+  if (m->push) {
+    stream_copy(m->res_map, y, elems * 2);
+  } else {
+    std::memcpy(m->res_host, y, elems * 2);
+  }
+  _mm_sfence();
+  __atomic_store_n(m->done, s, __ATOMIC_RELEASE);
+  _mm_sfence();  // the BAR mapping is write-combining: push the store out now
+}
+
+void run_cpu_work(Join* m, int layer, int qlen, uint32_t s, uint64_t t0) {
+  const int w = m->work.load(std::memory_order_relaxed);
+  const size_t elems = static_cast<size_t>(qlen) * m->hidden;
+  if (w == kServe) {
+    std::pair<Handler, void*> h{nullptr, nullptr};
+    {
+      std::lock_guard<std::mutex> lock(m->mu);
+      auto it = m->handlers.find(layer);
+      if (it != m->handlers.end()) h = it->second;
+    }
+    if (h.first != nullptr) {
+      try {
+        h.first(h.second, &qlen, m->topk, m->ids, m->weights, m->x, m->out);
+        return;
+      } catch (const std::exception& e) {
+        std::fprintf(stderr, "[kt-mc-join] CPU experts of layer %d failed: %s\n", layer, e.what());
+      }
+    } else {
+      std::fprintf(stderr, "[kt-mc-join] no CPU experts registered for layer %d\n", layer);
+    }
+    m->errors.fetch_add(1, std::memory_order_relaxed);
+    std::memset(m->out, 0, elems * 2);
+  } else if (w == kDummy) {
+    for (size_t i = 0; i < elems; ++i) m->out[i] = f32_to_bf16(pattern(kCpuTag, layer, s, static_cast<uint32_t>(i)));
+    const uint64_t until = t0 + m->dummy_ns.load(std::memory_order_relaxed);
+    if (m->touch != nullptr) {  // KT_MC_STANDIN_TOUCH_MB: stream memory during the step, as the CPU experts do
+      uint64_t sum = 0;
+      while (now_ns() < until)
+        for (int k = 0; k < 16; ++k) {
+          sum += m->touch[m->touch_off];
+          m->touch_off = (m->touch_off + 4096) % m->touch_len;
+        }
+      m->touch_sink += sum;
+    } else {
+      while (now_ns() < until) _mm_pause();
+    }
+  } else {
+    std::memset(m->out, 0, elems * 2);
+  }
+}
+
+void keepwarm_loop(Join* m, int cpu, int pause_us) {
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  CPU_SET(cpu, &set);
+  (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+  (void)pthread_setname_np(pthread_self(), "kt-mc-warm");
+  const size_t n = 512ul << 20;
+  auto* buf = static_cast<volatile uint8_t*>(std::aligned_alloc(4096, n));
+  if (buf == nullptr) return;
+  std::memset(const_cast<uint8_t*>(buf), 1, n);  // first touch from this CPU: the buffer lives on its node
+  size_t off = 0;
+  uint64_t sum = 0, lines = 0;
+  while (!m->stop.load(std::memory_order_relaxed)) {
+    if (m->keepwarm.load(std::memory_order_relaxed) == 0) {
+      for (int i = 0; i < 64; ++i) _mm_pause();
+      continue;
+    }
+    for (int i = 0; i < 256; ++i) {
+      sum += buf[off];
+      off += 4096;
+      if (off >= n) off = 0;
+    }
+    lines += 256;
+    const uint64_t until = now_ns() + static_cast<uint64_t>(pause_us) * 1000;
+    while (now_ns() < until && m->keepwarm.load(std::memory_order_relaxed)) _mm_pause();
+  }
+  m->keepwarm_lines.fetch_add(lines + (sum & 0), std::memory_order_relaxed);
+  std::free(const_cast<uint8_t*>(buf));
+}
+
+// Early reduction's CPU output and done word for card r, buffer chosen by the parity of s (see Ordering).
+uint64_t thread_cpu_ns(std::thread& t) {
+  if (!t.joinable()) return 0;
+  clockid_t c;
+  if (pthread_getcpuclockid(t.native_handle(), &c) != 0) return 0;
+  timespec ts{};
+  if (clock_gettime(c, &ts) != 0) return 0;
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+}
+
+#ifndef __SYCL_DEVICE_ONLY__
+// Wait (C0.1, bounded by the OS's umwait max_time) until `w` may have changed from `last`.
+__attribute__((target("waitpkg"))) inline void umwait_change(std::atomic<uint32_t>* w, uint32_t last) {
+  _umonitor(static_cast<void*>(w));
+  if (w->load(std::memory_order_acquire) != last) return;
+  (void)_umwait(1, __rdtsc() + 400000);
+}
+#else
+inline void umwait_change(std::atomic<uint32_t>*, uint32_t) {}
+#endif
+
+inline void deliver_early_data(Join* m, int r, size_t elems, uint32_t s) {
+  stream_copy(m->remote_map[r] + kPage + (2 + (s & 1u)) * m->slot_bytes, m->out, elems * 2);
+}
+inline void deliver_early_word(Join* m, int r, uint32_t s) {
+  __atomic_store_n(reinterpret_cast<uint32_t*>(m->remote_map[r]), s, __ATOMIC_RELEASE);
+}
+
+// Claim card r for sequence s; true if this thread won it and must write it. Load first, so that a card another
+// thread already took costs a shared read, not a line moved to this core.
+inline bool claim_card(Join* m, int r, uint32_t s) {
+  uint32_t e = s - 1;
+  if (m->claim[r].s.load(std::memory_order_relaxed) != e) return false;
+  return m->claim[r].s.compare_exchange_strong(e, s, std::memory_order_acq_rel, std::memory_order_relaxed);
+}
+// Claim cards in the given order and write their outputs; then one fence, their completion words, one fence. Each
+// card's output and word still come from one core, data before word; a fence per card cost ~1-2 us each.
+inline int deliver_claimed(Join* m, const int* order, int n, size_t elems, uint32_t s) {
+  int mine[kMaxWorld];
+  int k = 0;
+  for (int i = 0; i < n; ++i)
+    if (claim_card(m, order[i], s)) {
+      deliver_early_data(m, order[i], elems, s);
+      mine[k++] = order[i];
+    }
+  if (k == 0) return 0;
+  _mm_sfence();
+  for (int i = 0; i < k; ++i) deliver_early_word(m, mine[i], s);
+  _mm_sfence();
+  for (int i = 0; i < k; ++i) m->claim_fin[mine[i]].s.store(s, std::memory_order_release);
+  return k;
+}
+
+// Writer w of claimed delivery: claims cards from the far end (world-1-w downwards, wrapping, card 0 left to the proxy).
+void writer_claim_loop(Join* m, int w) {
+  uint32_t last = m->wr_seq.load(std::memory_order_acquire), last_arm = m->wr_arm.load(std::memory_order_acquire);
+  uint64_t idle_since = now_ns();
+  const int nc = m->world - 1;
+  while (!m->stop.load(std::memory_order_relaxed)) {
+    uint32_t s = m->wr_seq.load(std::memory_order_acquire);
+    if (s == last) {
+      if (m->wr_wait_mode >= 2) {
+        const uint32_t a = m->wr_arm.load(std::memory_order_acquire);
+        if (a == last_arm) {  // no CPU step started since the last one this writer saw: nap (long naps when idle)
+          const bool idle = now_ns() - idle_since > m->spin_ns;
+          timespec ts{0, static_cast<long>(idle ? m->wr_idle_us : m->wr_nap_us) * 1000};
+          nanosleep(&ts, nullptr);
+          continue;
+        }
+        // Armed: the CPU step of layer `a` runs; wait (umwait) for its end, or for a newer arm. predict: first sleep
+        // until shortly before the step's predicted end (one timer; under the C6 residency, so a shallow C-state).
+        if (m->wr_wait_mode == 3) {
+          const uint64_t dl = m->wr_arm_t.load(std::memory_order_relaxed) + m->wr_tc_ewma.load(std::memory_order_relaxed);
+          const uint64_t margin = static_cast<uint64_t>(m->wr_margin_us) * 1000;
+          if (dl > margin && dl - margin > now_ns() + 2000 && m->wr_seq.load(std::memory_order_acquire) == last) {
+            const uint64_t t = dl - margin;
+            timespec ts{static_cast<time_t>(t / 1000000000ull), static_cast<long>(t % 1000000000ull)};
+            clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr);
+          }
+        }
+        while (!m->stop.load(std::memory_order_relaxed) && m->wr_seq.load(std::memory_order_acquire) == last &&
+               m->wr_arm.load(std::memory_order_acquire) == a)
+          umwait_change(&m->wr_seq, last);
+        last_arm = a;
+        continue;
+      }
+      if (now_ns() - idle_since > m->spin_ns) {
+        std::this_thread::sleep_for(std::chrono::microseconds(m->wr_idle_us));
+      } else if (m->wr_wait_mode == 1) {
+        umwait_change(&m->wr_seq, last);
+      } else {
+        _mm_pause();
+      }
+      continue;
+    }
+    int mine = 0;
+    const int qlen = m->wr_qlen.load(std::memory_order_relaxed);
+    if (qlen >= m->wr_min_tokens) {  // below that the proxy alone is faster (Section: one fence per thread)
+      int order[kMaxWorld];
+      for (int k = 0; k < nc; ++k) order[k] = 1 + ((nc - 1 - w - k) % nc + nc) % nc;
+      // qlen is newer than s only if every card of s is already claimed, and then no claim of s below succeeds
+      mine = deliver_claimed(m, order, nc, static_cast<size_t>(qlen) * m->hidden, s);
+    }
+    if (mine > 0) {
+      m->st_wr.add(now_ns() - m->wr_t0.load(std::memory_order_relaxed));
+      m->wr_cards.fetch_add(static_cast<uint64_t>(mine), std::memory_order_relaxed);
+    }
+    last = s;
+    last_arm = m->wr_arm.load(std::memory_order_acquire);
+    idle_since = now_ns();
+  }
+}
+
+// Writer w (1-based thread index w + 1) of parallel delivery: cards r = w + 1, w + 1 + nth, ...
+void writer_loop(Join* m, int w, int cpu, int nth) {
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  CPU_SET(cpu, &set);
+  (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+  (void)pthread_setname_np(pthread_self(), "kt-mc-write");
+  if (m->wr_claim) {
+    (void)prctl(PR_SET_TIMERSLACK, 1000UL, 0, 0, 0);
+    writer_claim_loop(m, w);
+    return;
+  }
+  uint32_t last = 0;
+  uint64_t idle_since = now_ns();
+  while (!m->stop.load(std::memory_order_relaxed)) {
+    const uint32_t s = m->wr_seq.load(std::memory_order_acquire);
+    if (s == last) {
+      if (now_ns() - idle_since > m->spin_ns) {
+        std::this_thread::sleep_for(std::chrono::microseconds(20));
+      } else {
+        _mm_pause();
+      }
+      continue;
+    }
+    const size_t elems = static_cast<size_t>(m->wr_qlen.load(std::memory_order_relaxed)) * m->hidden;
+    for (int r = w + 1; r < m->world; r += nth) deliver_early_data(m, r, elems, s);
+    _mm_sfence();
+    for (int r = w + 1; r < m->world; r += nth) deliver_early_word(m, r, s);
+    _mm_sfence();
+    m->st_wr.add(now_ns() - m->wr_t0.load(std::memory_order_relaxed));
+    m->wr_done[w].s.store(s, std::memory_order_release);
+    last = s;
+    idle_since = now_ns();
+  }
+}
+
+// Rank 0, direct mode: sum the GPU partials as soon as they are all in, while the proxy runs the CPU experts.
+void reducer_loop(Join* m) {
+  (void)pthread_setname_np(pthread_self(), "kt-mc-reduce");
+  uint32_t last = 0;
+  uint64_t last_active = now_ns();
+  const uint16_t* srcs[kMaxWorld];
+  while (!m->stop.load(std::memory_order_relaxed)) {
+    const uint32_t s = wait_request(m, m->pseq, last, last_active);
+    if (s == 0) break;
+    const uint64_t t0 = now_ns();
+    bool ok = true;
+    for (int r = 1; r < m->world && ok; ++r) ok = wait_inner(m, &m->hdr->pseq[r].v[0], s);
+    const uint64_t t1 = now_ns();
+    int qlen = m->preq[1];
+    if (qlen <= 0 || qlen > m->max_tokens) qlen = 0;
+    const size_t elems = static_cast<size_t>(qlen) * m->hidden;
+    int nsrc = 0;
+    srcs[nsrc++] = m->partial;
+    for (int r = 1; r < m->world; ++r) srcs[nsrc++] = m->p_slot(r);
+    if (ok && elems > 0) {
+      presum_bf16(m->presum.data(), srcs, nsrc, elems);
+    } else if (elems > 0) {
+      std::memset(m->presum.data(), 0, elems * 4);
+    }
+    // Hidden reduction: the pre-sum goes into every card now, while the CPU experts still run.
+    for (int r = 0; r < m->world; ++r) stream_copy(m->remote_map[r] + kPage, m->presum.data(), elems * 4);
+    _mm_sfence();
+    __atomic_store_n(&m->presum_seq, s, __ATOMIC_RELEASE);
+    const uint64_t t2 = now_ns();
+    m->st_wait_presum.add(t1 - t0);
+    m->st_presum.add(t2 - t1);
+    last = s;
+    last_active = t2;
+  }
+}
+
+void proxy_rank0(Join* m) {
+  (void)pthread_setname_np(pthread_self(), "kt-mc-proxy0");
+  uint32_t last = 0;
+  uint64_t last_active = now_ns();
+  const uint16_t* srcs[kMaxWorld + 1];
+  while (!m->stop.load(std::memory_order_relaxed)) {
+    const uint32_t* first = m->cpu_experts ? m->submit : m->pseq;
+    const uint32_t s = wait_request(m, first, last, last_active);
+    if (s == 0) break;
+    const uint64_t t0 = now_ns();
+    m->keepwarm.store(0, std::memory_order_relaxed);
+    int layer = m->cpu_experts ? m->req[0] : m->preq[0];
+    int qlen = m->cpu_experts ? m->req[1] : m->preq[1];
+    if (qlen <= 0 || qlen > m->max_tokens) {
+      m->errors.fetch_add(1, std::memory_order_relaxed);
+      qlen = 0;
+    }
+    if (m->n_writers > 0 && m->wr_claim) {  // the previous layer's cards must finish before `out` is overwritten
+      const uint32_t prev = m->wr_seq.load(std::memory_order_relaxed);
+      for (int r = 0; r < m->world; ++r)
+        while (m->claim_fin[r].s.load(std::memory_order_acquire) != prev && !m->stop.load(std::memory_order_relaxed))
+          _mm_pause();
+      m->st_wr_wait.add(now_ns() - t0);
+    } else if (m->n_writers > 0) {  // the writers may still read the previous CPU output from `out`
+      const uint32_t prev = m->wr_seq.load(std::memory_order_relaxed);
+      for (int w = 0; w < m->n_writers; ++w)
+        while (m->wr_done[w].s.load(std::memory_order_acquire) != prev && !m->stop.load(std::memory_order_relaxed))
+          _mm_pause();
+      m->st_wr_wait.add(now_ns() - t0);
+    }
+    const uint64_t tc0 = now_ns();
+    if (m->wr_claim) {  // arm the writers: the CPU step of this layer starts now
+      m->wr_arm_t.store(tc0, std::memory_order_relaxed);
+      m->wr_arm.store(s, std::memory_order_release);
+    }
+    if (m->cpu_experts && qlen > 0) run_cpu_work(m, layer, qlen, s, t0);
+    const uint64_t t1 = now_ns();
+    if (m->wr_claim) {
+      const uint64_t e = m->wr_tc_ewma.load(std::memory_order_relaxed), d = t1 - tc0;
+      m->wr_tc_ewma.store(e == 0 ? d : e - e / 8 + d / 8, std::memory_order_relaxed);
+    }
+    m->st_cpu.add(t1 - t0);
+    if (m->mode == kGi) {
+      _mm_sfence();
+      __atomic_store_n(m->done, s, __ATOMIC_RELEASE);
+      _mm_sfence();
+      if (!m->helpers.empty()) m->keepwarm.store(1, std::memory_order_relaxed);
+      last = s;
+      last_active = now_ns();
+      m->st_total.add(last_active - t0);
+      m->served.fetch_add(1, std::memory_order_relaxed);
+      continue;
+    }
+    if (m->direct) {
+      // Every partial arrives in the segment from its GPU; sum; write the sum and the done word into every card.
+      const size_t elems = static_cast<size_t>(qlen) * m->hidden;
+      uint16_t* y = m->scratch.data();
+      if (m->reducer.joinable() || m->early_ar) {
+        (void)y;
+        // The CPU output goes into every card; the GPUs add it to the pre-sum the reducer already delivered.
+        // With parallel delivery the proxy keeps cards 0, nth, 2 nth, ... and hands the others to the writers.
+        const int nth = m->n_writers + 1;
+        if (m->n_writers > 0) {
+          m->wr_qlen.store(qlen, std::memory_order_relaxed);
+          m->wr_t0.store(t1, std::memory_order_relaxed);
+          m->wr_seq.store(s, std::memory_order_release);
+        }
+        if (m->n_writers > 0 && m->wr_claim) {  // claimed: cards 0, 1, ... unless a writer took them first
+          if (qlen < m->wr_min_tokens) {
+            // No writer takes part: write every card as the serial path does, then advance the claim words with plain
+            // stores (a locked compare-exchange between two cards' writes drains the write-combining buffers).
+            for (int r = 0; r < m->world; ++r) deliver_early_data(m, r, elems, s);
+            _mm_sfence();
+            for (int r = 0; r < m->world; ++r) deliver_early_word(m, r, s);
+            _mm_sfence();
+            for (int r = 0; r < m->world; ++r) {
+              m->claim[r].s.store(s, std::memory_order_relaxed);
+              m->claim_fin[r].s.store(s, std::memory_order_release);
+            }
+          } else {
+            int order[kMaxWorld];
+            for (int r = 0; r < m->world; ++r) order[r] = r;
+            (void)deliver_claimed(m, order, m->world, elems, s);
+          }
+          const uint64_t t4 = now_ns();
+          m->st_reduce.add(t4 - t1);
+          m->st_push.add(0);
+          m->st_total.add(t4 - t0);
+          if (!m->helpers.empty()) m->keepwarm.store(1, std::memory_order_relaxed);
+          last = s;
+          last_active = t4;
+          m->served.fetch_add(1, std::memory_order_relaxed);
+          continue;
+        }
+        if (m->cpu_experts)
+          for (int r = 0; r < m->world; r += nth) deliver_early_data(m, r, elems, s);
+        _mm_sfence();
+        const uint64_t t2 = now_ns();
+        m->st_reduce.add(t2 - t1);  // here: CPU output push
+        if (!m->early_ar) (void)wait_inner(m, &m->presum_seq, s);
+        const uint64_t t3 = now_ns();
+        m->st_wait_partials.add(t3 - t2);
+        for (int r = 0; r < m->world; r += nth) deliver_early_word(m, r, s);
+        _mm_sfence();
+        if (!m->helpers.empty()) m->keepwarm.store(1, std::memory_order_relaxed);
+        const uint64_t t4 = now_ns();
+        m->st_push.add(t4 - t3);
+        m->st_total.add(t4 - t0);
+        last = s;
+        last_active = t4;
+        m->served.fetch_add(1, std::memory_order_relaxed);
+        continue;
+      }
+      bool ok = wait_inner(m, m->pseq, s);
+      for (int r = 1; r < m->world && ok; ++r) ok = wait_inner(m, &m->hdr->pseq[r].v[0], s);
+      const uint64_t t2 = now_ns();
+      m->st_wait_partials.add(t2 - t1);
+      int nsrc = 0;
+      srcs[nsrc++] = m->partial;
+      for (int r = 1; r < m->world; ++r) srcs[nsrc++] = m->p_slot(r);
+      if (m->cpu_experts) srcs[nsrc++] = m->out;
+      if (m->debug && ok && elems > 0) {  // read each source once (into scratch2), then reduce from caches
+        if (m->scratch2.size() < elems) m->scratch2.resize(elems);
+        uint64_t a = now_ns();
+        std::memcpy(m->scratch2.data(), m->partial, elems * 2);
+        uint64_t b = now_ns();
+        std::memcpy(m->scratch2.data(), m->p_slot(1), elems * 2);
+        uint64_t c = now_ns();
+        std::memcpy(m->scratch2.data(), m->out, elems * 2);
+        uint64_t d = now_ns();
+        // d1: first reduce (sources just read), d2: second reduce back to back, d3: unchanged (cpu_out read)
+        const uint64_t e = now_ns();
+        reduce_bf16(m->scratch.data(), srcs, nsrc, elems);
+        const uint64_t f = now_ns();
+        reduce_bf16(m->scratch.data(), srcs, nsrc, elems);
+        const uint64_t g = now_ns();
+        (void)a; (void)b; (void)c;
+        m->st_d1.add(f - e);
+        m->st_d2.add(g - f);
+        m->st_d3.add(d - c);
+      }
+      if (ok && elems > 0) {
+        reduce_bf16(y, srcs, nsrc, elems);
+      } else if (elems > 0) {
+        std::memset(y, 0, elems * 2);
+      }
+      const uint64_t t3 = now_ns();
+      m->st_reduce.add(t3 - t2);
+      if (m->push)
+        for (int r = 0; r < m->world; ++r) stream_copy(m->remote_map[r] + kPage, y, elems * 2);
+      _mm_sfence();
+      for (int r = 0; r < m->world; ++r) __atomic_store_n(reinterpret_cast<uint32_t*>(m->remote_map[r]), s, __ATOMIC_RELEASE);
+      _mm_sfence();
+      const uint64_t t4 = now_ns();
+      m->st_push.add(t4 - t3);
+      m->st_total.add(t4 - t0);
+      last = s;
+      last_active = t4;
+      m->served.fetch_add(1, std::memory_order_relaxed);
+      continue;
+    }
+    // Fused: wait for every rank's partial, sum, hand the sum to the other proxies, deliver to this card.
+    bool ok = wait_inner(m, m->pseq, s);
+    for (int r = 1; r < m->world && ok; ++r) ok = wait_inner(m, &m->hdr->pseq[r].v[0], s);
+    const uint64_t t2 = now_ns();
+    m->st_wait_partials.add(t2 - t1);
+    const size_t elems = static_cast<size_t>(qlen) * m->hidden;
+    uint16_t* y = m->world > 1 ? m->y_slot() : m->res_host;  // world 1: build the sum in host USM directly
+    int nsrc = 0;
+    srcs[nsrc++] = m->partial;
+    for (int r = 1; r < m->world; ++r) srcs[nsrc++] = m->p_slot(r);
+    if (m->cpu_experts) srcs[nsrc++] = m->out;
+    if (m->debug && ok && elems > 0) {  // read each source once: rank-0 partial, peer slots, CPU output
+      uint64_t a = now_ns();
+      std::memcpy(m->scratch.data(), m->partial, elems * 2);
+      uint64_t b = now_ns();
+      if (m->world > 1) std::memcpy(m->scratch.data(), m->p_slot(1), elems * 2);
+      uint64_t c = now_ns();
+      std::memcpy(m->scratch.data(), m->out, elems * 2);
+      uint64_t d = now_ns();
+      m->st_d1.add(b - a);
+      m->st_d2.add(c - b);
+      m->st_d3.add(d - c);
+    }
+    if (ok && elems > 0) {
+      reduce_bf16(y, srcs, nsrc, elems);
+    } else if (elems > 0) {
+      std::memset(y, 0, elems * 2);
+    }
+    if (m->world > 1) {
+      m->hdr->yseq.v[1] = static_cast<uint32_t>(qlen);
+      __atomic_store_n(&m->hdr->yseq.v[0], s, __ATOMIC_RELEASE);
+    }
+    const uint64_t t3 = now_ns();
+    m->st_reduce.add(t3 - t2);
+    if (m->push || m->world > 1) {
+      deliver(m, y, elems, s);
+    } else {
+      _mm_sfence();
+      __atomic_store_n(m->done, s, __ATOMIC_RELEASE);
+      _mm_sfence();
+    }
+    const uint64_t t4 = now_ns();
+    m->st_push.add(t4 - t3);
+    m->st_total.add(t4 - t0);
+    last = s;
+    last_active = t4;
+    m->served.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
+void proxy_peer(Join* m) {
+  (void)pthread_setname_np(pthread_self(), "kt-mc-proxy");
+  uint32_t last = 0;
+  uint64_t last_active = now_ns();
+  while (!m->stop.load(std::memory_order_relaxed)) {
+    const uint32_t s = wait_request(m, m->pseq, last, last_active);
+    if (s == 0) break;
+    const uint64_t t0 = now_ns();
+    int qlen = m->preq[1];
+    if (qlen <= 0 || qlen > m->max_tokens) {
+      m->errors.fetch_add(1, std::memory_order_relaxed);
+      qlen = 0;
+    }
+    const size_t elems = static_cast<size_t>(qlen) * m->hidden;
+    if (m->debug) {  // where does the copy time go: GPU-written host USM read, shm write, cached re-read
+      const uint64_t a = now_ns();
+      std::memcpy(m->scratch.data(), m->partial, elems * 2);
+      const uint64_t b = now_ns();
+      std::memcpy(m->p_slot(m->rank), m->scratch.data(), elems * 2);
+      const uint64_t c = now_ns();
+      std::memcpy(m->scratch.data(), m->partial, elems * 2);
+      const uint64_t d = now_ns();
+      m->st_d1.add(b - a);
+      m->st_d2.add(c - b);
+      m->st_d3.add(d - c);
+    }
+    if (m->direct) {
+      // Non-temporal stores: no read-for-ownership of lines the reducer's socket read last layer.
+      stream_copy(m->p_slot(m->rank), m->partial, elems * 2);
+      _mm_sfence();
+    } else {
+      std::memcpy(m->p_slot(m->rank), m->partial, elems * 2);
+    }
+    m->hdr->pseq[m->rank].v[1] = static_cast<uint32_t>(qlen);
+    __atomic_store_n(&m->hdr->pseq[m->rank].v[0], s, __ATOMIC_RELEASE);
+    const uint64_t t1 = now_ns();
+    m->st_copy.add(t1 - t0);
+    if (m->direct) {  // rank 0's proxy writes the sum and the done word into this card itself
+      m->st_total.add(t1 - t0);
+      last = s;
+      last_active = t1;
+      m->served.fetch_add(1, std::memory_order_relaxed);
+      continue;
+    }
+    const bool ok = wait_inner(m, &m->hdr->yseq.v[0], s);
+    const uint64_t t2 = now_ns();
+    m->st_wait_y.add(t2 - t1);
+    if (!ok) std::memset(m->y_slot(), 0, elems * 2);
+    deliver(m, m->y_slot(), elems, s);
+    const uint64_t t3 = now_ns();
+    m->st_push.add(t3 - t2);
+    m->st_total.add(t3 - t0);
+    last = s;
+    last_active = t3;
+    m->served.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
+void* host_alloc(Join* m, size_t bytes) {
+  const size_t n = (bytes + kPage - 1) / kPage * kPage;
+  void* p = sycl::aligned_alloc_host(kPage, n, m->ctx);
+  if (p == nullptr) throw std::runtime_error("kt-mc-join: host USM allocation failed");
+  std::memset(p, 0, n);
+  return p;
+}
+
+}  // namespace
+
+// rank/world: tensor-parallel position. mode: 0 kGi, 1 kFused. cpu_experts: this rank's proxy runs the CPU experts
+// (rank 0 only). shm_name: "/name" shared by all ranks of one join; shm_create on exactly one rank, before the others
+// open it. push: result through the BAR (true) or host USM (false). proxy_cpu: pin the proxy (-1: no pinning).
+int create(intptr_t queue_ptr, int max_tokens, int hidden, int topk, int rank, int world, int mode, bool cpu_experts,
+           const std::string& shm_name, bool shm_create, bool push, int proxy_cpu, bool direct, bool early_ar) {
+  auto* q = reinterpret_cast<sycl::queue*>(queue_ptr);
+  if (world < 1 || world > kMaxWorld || rank < 0 || rank >= world) throw std::runtime_error("kt-mc-join: bad rank/world");
+  if (cpu_experts && rank != 0) throw std::runtime_error("kt-mc-join: CPU experts run on rank 0's proxy");
+  auto m = std::make_unique<Join>();
+  m->ctx = q->get_context();
+  m->rank = rank;
+  m->world = world;
+  m->mode = mode;
+  m->cpu_experts = cpu_experts;
+  m->push = push;
+  m->max_tokens = max_tokens;
+  m->hidden = hidden;
+  m->topk = topk;
+  // KT_MC_PROXY_CPU=c0,c1,...: proxy core of rank r (the reducer takes c0 + 2) when the caller passes -1.
+  if (const char* e = std::getenv("KT_MC_PROXY_CPU"); e != nullptr && proxy_cpu < 0) {
+    std::string list(e);
+    size_t pos = 0;
+    for (int r = 0; r < rank && pos != std::string::npos; ++r) {
+      pos = list.find(',', pos);
+      if (pos != std::string::npos) ++pos;
+    }
+    if (pos != std::string::npos && pos < list.size()) proxy_cpu = std::atoi(list.c_str() + pos);
+  }
+  m->proxy_cpu = proxy_cpu;
+  m->direct = direct && mode == kFused && world > 1;
+  m->early_ar = early_ar && m->direct;
+  if (const char* e = std::getenv("KT_MC_SPIN_US")) m->spin_ns = std::strtoull(e, nullptr, 10) * 1000ull;
+  if (const char* e = std::getenv("KT_MC_DEBUG")) m->debug = std::atoi(e) != 0;
+  if (const char* e = std::getenv("KT_MC_STATS_FILE")) m->stats_file = std::string(e) + ".rank" + std::to_string(rank);
+  m->scratch.resize(static_cast<size_t>(max_tokens) * hidden);
+  const size_t t = static_cast<size_t>(max_tokens);
+  const size_t ybytes = t * hidden * 2;
+  m->slot_bytes = (ybytes + kPage - 1) / kPage * kPage;
+  Join* p = m.get();
+  m->submit = static_cast<uint32_t*>(host_alloc(p, kPage));
+  m->req = static_cast<int32_t*>(host_alloc(p, kPage));
+  m->pseq = static_cast<uint32_t*>(host_alloc(p, kPage));
+  m->preq = static_cast<int32_t*>(host_alloc(p, kPage));
+  m->stat = static_cast<uint32_t*>(host_alloc(p, kPage));
+  m->ids = static_cast<int64_t*>(host_alloc(p, t * topk * sizeof(int64_t)));
+  m->weights = static_cast<float*>(host_alloc(p, t * topk * sizeof(float)));
+  m->x = static_cast<uint16_t*>(host_alloc(p, ybytes));
+  m->out = static_cast<uint16_t*>(host_alloc(p, ybytes));
+  m->partial = static_cast<uint16_t*>(host_alloc(p, ybytes));
+  m->res_host = static_cast<uint16_t*>(host_alloc(p, ybytes));
+  m->dev = static_cast<uint32_t*>(sycl::aligned_alloc_device(kPage, kPage, q->get_device(), m->ctx));
+  if (m->dev == nullptr) throw std::runtime_error("kt-mc-join: device USM allocation failed");
+  q->memset(m->dev, 0, kPage).wait();
+
+  // Done word + result in device memory mapped into the host (2 MiB granularity: its own buffer object).
+  // Done word, result (or fp32 pre-sum: 2 slots), CPU output in two slots by the parity of the sequence number: rank 0
+  // may start the next layer's CPU work before another rank has read this layer's output (bounded to one layer by
+  // the GPU all-reduce or the partial hand-off), so the next output must not overwrite it.
+  const size_t need = kPage + 4 * m->slot_bytes;
+  m->map_len = (need + (2u << 20) - 1) / (2u << 20) * (2u << 20);
+  m->devmem = static_cast<uint8_t*>(sycl::aligned_alloc_device(2u << 20, m->map_len, q->get_device(), m->ctx));
+  if (m->devmem == nullptr) throw std::runtime_error("kt-mc-join: device allocation for the mapped region failed");
+  q->memset(m->devmem, 0, m->map_len).wait();
+  auto zctx = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(m->ctx);
+  ze_ipc_mem_handle_t h{};
+  void* mp = MAP_FAILED;
+  if (zeMemGetIpcHandle(zctx, m->devmem, &h) == ZE_RESULT_SUCCESS) {
+    int fd;
+    std::memcpy(&fd, &h, sizeof(fd));
+    mp = mmap(nullptr, m->map_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    zeMemPutIpcHandle(zctx, h);
+  }
+  if (mp == MAP_FAILED) throw std::runtime_error("kt-mc-join: cannot map device memory into the host");
+  if (m->direct) {
+    // Keep an exportable fd of the region open for rank 0's proxy (pidfd_getfd), and let a sibling take it.
+    ze_ipc_mem_handle_t h2{};
+    if (zeMemGetIpcHandle(zctx, m->devmem, &h2) != ZE_RESULT_SUCCESS)
+      throw std::runtime_error("kt-mc-join: no IPC handle for the mapped region");
+    std::memcpy(&m->export_fd, &h2, sizeof(int));
+    (void)prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+  }
+  m->map = static_cast<uint8_t*>(mp);
+  m->done = reinterpret_cast<uint32_t*>(m->map);
+  m->done_gpu = reinterpret_cast<uint32_t*>(m->devmem);
+  m->res_map = reinterpret_cast<uint16_t*>(m->map + kPage);
+  m->res_gpu = reinterpret_cast<uint16_t*>(m->devmem + kPage);
+
+  if (mode == kFused && world > 1) {
+    m->shm_name = shm_name;
+    m->shm_owner = shm_create;
+    m->shm_len = kPage + static_cast<size_t>(world + 1) * m->slot_bytes;
+    int fd = -1;
+    if (shm_create) {
+      (void)shm_unlink(shm_name.c_str());
+      fd = shm_open(shm_name.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+      if (fd >= 0 && ftruncate(fd, static_cast<off_t>(m->shm_len)) != 0) {
+        close(fd);
+        fd = -1;
+      }
+    } else {
+      fd = shm_open(shm_name.c_str(), O_RDWR, 0600);
+    }
+    if (fd < 0) throw std::runtime_error("kt-mc-join: shm_open failed for " + shm_name);
+    void* sp = mmap(nullptr, m->shm_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (sp == MAP_FAILED) throw std::runtime_error("kt-mc-join: shm mmap failed");
+    m->shm = static_cast<uint8_t*>(sp);
+    m->hdr = reinterpret_cast<ShmHdr*>(m->shm);
+    if (shm_create) {
+      std::memset(m->shm, 0, m->shm_len);  // first touch from this rank's CPU: the pages live on its node
+      __atomic_store_n(&m->hdr->magic.v[0], kMagic, __ATOMIC_RELEASE);
+    } else if (__atomic_load_n(&m->hdr->magic.v[0], __ATOMIC_ACQUIRE) != kMagic) {
+      throw std::runtime_error("kt-mc-join: shared segment not initialised (create on the owner rank first)");
+    }
+    if (m->direct) {
+      Line& e = m->hdr->exp[rank];
+      e.v[1] = static_cast<uint32_t>(getpid());
+      e.v[2] = static_cast<uint32_t>(m->export_fd);
+      e.v[3] = static_cast<uint32_t>(m->map_len / kPage);
+      __atomic_store_n(&e.v[0], 1u, __ATOMIC_RELEASE);
+    }
+  }
+  if (m->direct) m->remote_map[rank] = m->map;
+  const bool needs_proxy = rank == 0 || (mode == kFused && !m->early_ar);
+  m->hidden_mode = m->direct && std::getenv("KT_MC_NO_REDUCER") == nullptr && !m->early_ar;
+  if (m->direct && rank == 0) {
+    m->reducer_cpu = proxy_cpu >= 0 ? proxy_cpu + 2 : -1;
+    if (const char* e = std::getenv("KT_MC_REDUCER_CPU")) m->reducer_cpu = std::atoi(e);
+    if (std::getenv("KT_MC_NO_REDUCER") == nullptr && !m->early_ar) {
+      m->presum.assign(static_cast<size_t>(max_tokens) * hidden, 0.0f);
+      m->reducer = std::thread(reducer_loop, p);
+      if (m->reducer_cpu >= 0) {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        CPU_SET(m->reducer_cpu, &set);
+        (void)pthread_setaffinity_np(m->reducer.native_handle(), sizeof(set), &set);
+      }
+    }
+  }
+  if (const char* e = std::getenv("KT_MC_KEEPWARM_CPUS"); e != nullptr && cpu_experts) {
+    int pause_us = 1;
+    if (const char* pz = std::getenv("KT_MC_KEEPWARM_PAUSE_US")) pause_us = std::atoi(pz);
+    std::string list(e), tok;
+    for (size_t i = 0; i <= list.size(); ++i) {
+      if (i == list.size() || list[i] == ',') {
+        if (!tok.empty()) m->helpers.emplace_back(keepwarm_loop, p, std::atoi(tok.c_str()), pause_us);
+        tok.clear();
+      } else {
+        tok += list[i];
+      }
+    }
+  }
+  if (const char* e = std::getenv("KT_MC_STANDIN_TOUCH_MB"); e != nullptr && cpu_experts) {
+    m->touch_len = static_cast<size_t>(std::max(1, std::atoi(e))) << 20;
+    auto* b = static_cast<uint8_t*>(std::aligned_alloc(4096, m->touch_len));
+    if (b != nullptr) {
+      std::memset(b, 1, m->touch_len);
+      m->touch = b;
+    }
+  }
+  if (const char* e = std::getenv("KT_MC_WRITER_CPUS"); e != nullptr && *e != 0 && cpu_experts && m->early_ar) {
+    std::vector<int> cpus;
+    std::string list(e), tok;
+    for (size_t i = 0; i <= list.size(); ++i) {
+      if (i == list.size() || list[i] == ',') {
+        if (!tok.empty()) cpus.push_back(std::atoi(tok.c_str()));
+        tok.clear();
+      } else {
+        tok += list[i];
+      }
+    }
+    if (static_cast<int>(cpus.size()) > world - 1) cpus.resize(world - 1);  // at most one writer per remaining card
+    m->n_writers = static_cast<int>(cpus.size());
+    m->wr_done = std::make_unique<Join::WrDone[]>(cpus.size() + 1);
+    if (const char* md = std::getenv("KT_MC_WRITER_MODE")) m->wr_claim = std::string(md) == "claim";
+    if (const char* wt = std::getenv("KT_MC_WRITER_WAIT")) {
+      const std::string v(wt);
+      m->wr_wait_mode = v == "umwait" ? 1 : v == "arm" ? 2 : v == "predict" ? 3 : 0;
+    }
+    if (const char* nz = std::getenv("KT_MC_WRITER_NAP_US")) m->wr_nap_us = std::max(1, std::atoi(nz));
+    if (const char* mg = std::getenv("KT_MC_WRITER_MARGIN_US")) m->wr_margin_us = std::max(0, std::atoi(mg));
+    if (const char* iu = std::getenv("KT_MC_WRITER_IDLE_US")) m->wr_idle_us = std::max(1, std::atoi(iu));
+    if (const char* mt = std::getenv("KT_MC_WRITER_MIN_TOKENS")) m->wr_min_tokens = std::max(1, std::atoi(mt));
+    if (m->wr_wait_mode >= 2 && !m->wr_claim) throw std::runtime_error("kt-mc-join: KT_MC_WRITER_WAIT=arm needs claim");
+    m->claim = std::make_unique<Join::CardClaim[]>(static_cast<size_t>(world));
+    m->claim_fin = std::make_unique<Join::CardClaim[]>(static_cast<size_t>(world));
+    m->cpu_base_wr.assign(cpus.size(), 0);
+    for (int w = 0; w < m->n_writers; ++w) m->writers.emplace_back(writer_loop, p, w, cpus[w], m->n_writers + 1);
+  }
+  if (needs_proxy) {
+    m->proxy = std::thread(rank == 0 ? proxy_rank0 : proxy_peer, p);
+    if (proxy_cpu >= 0) {
+      cpu_set_t set;
+      CPU_ZERO(&set);
+      CPU_SET(proxy_cpu, &set);
+      (void)pthread_setaffinity_np(m->proxy.native_handle(), sizeof(set), &set);
+    }
+  }
+  g_joins.push_back(std::move(m));
+  return static_cast<int>(g_joins.size()) - 1;
+}
+
+// Rank 0, direct mode, after every rank created its join: map every other rank's device region into this process.
+void connect(int id) {
+  Join& m = join(id);
+  if (!m.direct || m.rank != 0) return;
+  for (int r = 1; r < m.world; ++r) {
+    Line& e = m.hdr->exp[r];
+    const uint64_t t0 = now_ns();
+    while (__atomic_load_n(&e.v[0], __ATOMIC_ACQUIRE) != 1u) {
+      if (now_ns() - t0 > 30'000'000'000ull) throw std::runtime_error("kt-mc-join: peer never exported its region");
+      _mm_pause();
+    }
+    const int pidfd = static_cast<int>(syscall(SYS_pidfd_open, static_cast<pid_t>(e.v[1]), 0));
+    if (pidfd < 0) throw std::runtime_error("kt-mc-join: pidfd_open failed");
+    const int fd = static_cast<int>(syscall(SYS_pidfd_getfd, pidfd, static_cast<int>(e.v[2]), 0));
+    close(pidfd);
+    if (fd < 0) throw std::runtime_error("kt-mc-join: pidfd_getfd failed (ptrace permission?)");
+    const size_t len = static_cast<size_t>(e.v[3]) * kPage;
+    void* p = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (p == MAP_FAILED) throw std::runtime_error("kt-mc-join: mmap of a peer's device region failed");
+    m.remote_map[r] = static_cast<uint8_t*>(p);
+  }
+  // Every rank has mapped the segment (each exported only after mapping it): drop the name, keep the mappings.
+  if (m.shm_owner && !m.shm_name.empty()) (void)shm_unlink(m.shm_name.c_str());
+}
+
+void register_layer(int id, int layer, intptr_t fn, intptr_t obj) {
+  Join& m = join(id);
+  std::lock_guard<std::mutex> lock(m.mu);
+  m.handlers[layer] = {reinterpret_cast<Handler>(fn), reinterpret_cast<void*>(obj)};
+}
+
+void set_work(int id, int work, int64_t dummy_ns) {
+  join(id).dummy_ns.store(static_cast<uint64_t>(dummy_ns));
+  join(id).work.store(work);
+}
+
+// K1/K2 (rank 0 with CPU experts): tokens, ids and weights into host USM; publish the request.
+void dispatch(intptr_t queue_ptr, int id, int layer, uintptr_t x_dev, uintptr_t ids_dev, int ids_bits,
+              uintptr_t weights_dev, int n_tokens) {
+  auto* q = reinterpret_cast<sycl::queue*>(queue_ptr);
+  Join& m = join(id);
+  if (!m.cpu_experts) throw std::runtime_error("kt-mc-join: dispatch on a join without CPU experts");
+  if (n_tokens <= 0 || n_tokens > m.max_tokens) throw std::runtime_error("kt-mc-join: token count out of range");
+  if (ids_bits != 64 && ids_bits != 32) throw std::runtime_error("kt-mc-join: expert ids must be int32 or int64");
+  const size_t nx = static_cast<size_t>(n_tokens) * m.hidden;
+  const size_t nk = static_cast<size_t>(n_tokens) * m.topk;
+  const auto* dx = reinterpret_cast<const uint16_t*>(x_dev);
+  const auto* dw = reinterpret_cast<const float*>(weights_dev);
+  uint16_t* hx = m.x;
+  int64_t* hids = m.ids;
+  float* hw = m.weights;
+  int32_t* req = m.req;
+  if (g_vec_disp && nx % 8 == 0 && nx / 8 >= nk) {
+    const auto* sx = reinterpret_cast<const sycl::uint4*>(dx);
+    auto* tx = reinterpret_cast<sycl::uint4*>(hx);
+    const bool i64 = ids_bits == 64;
+    const auto* d64 = reinterpret_cast<const int64_t*>(ids_dev);
+    const auto* d32 = reinterpret_cast<const int32_t*>(ids_dev);
+    q->parallel_for<McDispatchVec>(sycl::range<1>(nx / 8), [=](sycl::id<1> idx) {
+      const size_t i = idx[0];
+      tx[i] = sx[i];
+      if (i < nk) {
+        hids[i] = i64 ? d64[i] : static_cast<int64_t>(d32[i]);
+        hw[i] = dw[i];
+      }
+      if (i == 0) {
+        req[0] = layer;
+        req[1] = n_tokens;
+      }
+    });
+  } else if (ids_bits == 64) {
+    const auto* dids = reinterpret_cast<const int64_t*>(ids_dev);
+    q->parallel_for<McDispatch64>(sycl::range<1>(nx), [=](sycl::id<1> idx) {
+      const size_t i = idx[0];
+      hx[i] = dx[i];
+      if (i < nk) {
+        hids[i] = dids[i];
+        hw[i] = dw[i];
+      }
+      if (i == 0) {
+        req[0] = layer;
+        req[1] = n_tokens;
+      }
+    });
+  } else {
+    const auto* dids = reinterpret_cast<const int32_t*>(ids_dev);
+    q->parallel_for<McDispatch32>(sycl::range<1>(nx), [=](sycl::id<1> idx) {
+      const size_t i = idx[0];
+      hx[i] = dx[i];
+      if (i < nk) {
+        hids[i] = static_cast<int64_t>(dids[i]);
+        hw[i] = dw[i];
+      }
+      if (i == 0) {
+        req[0] = layer;
+        req[1] = n_tokens;
+      }
+    });
+  }
+  uint32_t* submit = m.submit;
+  uint32_t* dev = m.dev;
+  q->single_task<McPublish>([=] {
+    const uint32_t s = dev[0] + 1;
+    dev[0] = s;
+    SysAtomic a(submit[0]);
+    a.store(s, sycl::memory_order::release, kSys);
+  });
+}
+
+// KP (kFused, every rank): this rank's GPU partial into host USM, then its sequence number.
+void publish_partial(intptr_t queue_ptr, int id, int layer, uintptr_t y_dev, int n_tokens) {
+  auto* q = reinterpret_cast<sycl::queue*>(queue_ptr);
+  Join& m = join(id);
+  if (m.mode != kFused) throw std::runtime_error("kt-mc-join: publish_partial needs a fused join");
+  if (n_tokens <= 0 || n_tokens > m.max_tokens) throw std::runtime_error("kt-mc-join: token count out of range");
+  const size_t nx = static_cast<size_t>(n_tokens) * m.hidden;
+  const auto* dy = reinterpret_cast<const uint16_t*>(y_dev);
+  uint16_t* hp = m.partial;
+  int32_t* preq = m.preq;
+  uint32_t* pseq = m.pseq;
+  const bool direct = false;
+  q->parallel_for<McPartialCopy>(sycl::range<1>(nx), [=](sycl::id<1> idx) {
+    const size_t i = idx[0];
+    hp[i] = dy[i];
+    if (i == 0) {
+      if (direct) {
+        preq[0] = n_tokens;
+        preq[1] = layer;
+      } else {
+        preq[0] = layer;
+        preq[1] = n_tokens;
+      }
+    }
+  });
+  uint32_t* dev = m.dev;
+  q->single_task<McPartialPub>([=] {
+    const uint32_t s = dev[3] + 1;
+    dev[3] = s;
+    SysAtomic a(pseq[0]);
+    a.store(s, sycl::memory_order::release, kSys);
+  });
+}
+
+namespace {
+void enqueue_wait(sycl::queue* q, Join& m, int counter, int64_t max_polls) {
+  uint32_t* done = m.done_gpu;
+  uint32_t* stat = m.stat;
+  uint32_t* dev = m.dev;
+  const uint32_t cap = static_cast<uint32_t>(max_polls);
+  q->single_task<McWaitFused>([=] {
+    const uint32_t target = dev[counter];
+    uint32_t polls = 0;
+    bool ok = false;
+    SysAtomic d(done[0]);
+    for (; polls < cap; ++polls) {
+      // At least target: the proxy may already have written the next layer's word.
+      const int32_t ahead = static_cast<int32_t>(d.load(sycl::memory_order::acquire, kSys) - target);
+      if (ahead >= 0) {
+        ok = true;
+        if (ahead > 0) dev[7] += 1;  // waits that found a later layer's word (this GPU was a layer behind)
+        break;
+      }
+    }
+    dev[1] += polls;
+    stat[0] = polls;
+    stat[1] = dev[1];
+    if (!ok) {
+      dev[2] += 1;
+      SysAtomic t(stat[2]);
+      t.store(dev[2], sycl::memory_order::release, kSys);
+    }
+  });
+}
+}  // namespace
+
+// kGi K3/K4 (rank 0): wait for the CPU experts, y += their output.
+void combine_add(intptr_t queue_ptr, int id, uintptr_t y_dev, int n_tokens, int64_t max_polls) {
+  auto* q = reinterpret_cast<sycl::queue*>(queue_ptr);
+  Join& m = join(id);
+  if (n_tokens <= 0 || n_tokens > m.max_tokens) throw std::runtime_error("kt-mc-join: token count out of range");
+  enqueue_wait(q, m, 0, max_polls);
+  const size_t nx = static_cast<size_t>(n_tokens) * m.hidden;
+  auto* dy = reinterpret_cast<uint16_t*>(y_dev);
+  const uint16_t* hout = m.out;
+  if (g_vec_add && nx % 8 == 0) {
+    auto* vy = reinterpret_cast<sycl::uint4*>(dy);
+    const auto* vo = reinterpret_cast<const sycl::uint4*>(hout);
+    q->parallel_for<McAddGiVec>(sycl::range<1>(nx / 8), [=](sycl::id<1> idx) {
+      const size_t i = idx[0];
+      const sycl::uint4 a = vy[i], b = vo[i];
+      sycl::uint4 o;
+      for (int k = 0; k < 4; ++k) {
+        const uint32_t wa = a[k], wb = b[k];
+        const uint32_t lo = f32_to_bf16(bf16_to_f32(static_cast<uint16_t>(wa & 0xffffu)) +
+                                        bf16_to_f32(static_cast<uint16_t>(wb & 0xffffu)));
+        const uint32_t hi = f32_to_bf16(bf16_to_f32(static_cast<uint16_t>(wa >> 16)) +
+                                        bf16_to_f32(static_cast<uint16_t>(wb >> 16)));
+        o[k] = lo | (hi << 16);
+      }
+      vy[i] = o;
+    });
+    return;
+  }
+  q->parallel_for<McAddGi>(sycl::range<1>(nx), [=](sycl::id<1> idx) {
+    const size_t i = idx[0];
+    dy[i] = f32_to_bf16(bf16_to_f32(dy[i]) + bf16_to_f32(hout[i]));
+  });
+}
+
+// kFused KW/KC (every rank): wait for this rank's done word, copy the sum into y_out.
+void wait_result(intptr_t queue_ptr, int id, uintptr_t y_out, int n_tokens, int64_t max_polls) {
+  auto* q = reinterpret_cast<sycl::queue*>(queue_ptr);
+  Join& m = join(id);
+  if (m.mode != kFused) throw std::runtime_error("kt-mc-join: wait_result needs a fused join");
+  if (n_tokens <= 0 || n_tokens > m.max_tokens) throw std::runtime_error("kt-mc-join: token count out of range");
+  enqueue_wait(q, m, 3, max_polls);
+  const size_t nx = static_cast<size_t>(n_tokens) * m.hidden;
+  auto* dy = reinterpret_cast<uint16_t*>(y_out);
+  if (m.direct && m.reducer_cpu != -2 && m.rank >= 0 && m.hidden_mode) {
+    const float* ps = reinterpret_cast<const float*>(m.devmem + kPage);
+    const uint8_t* cbase = m.devmem + kPage + 2 * m.slot_bytes;
+    const size_t sb = m.slot_bytes;
+    const uint32_t* dev = m.dev;
+    const bool has_cpu = m.hidden_has_cpu;
+    q->parallel_for<McHiddenAdd>(sycl::range<1>(nx), [=](sycl::id<1> idx) {
+      const size_t i = idx[0];
+      const auto* co = reinterpret_cast<const uint16_t*>(cbase + (dev[3] & 1u) * sb);
+      dy[i] = f32_to_bf16(ps[i] + (has_cpu ? bf16_to_f32(co[i]) : 0.0f));
+    });
+    return;
+  }
+  const uint16_t* src = m.push ? m.res_gpu : m.res_host;
+  if (m.direct && !m.push) throw std::runtime_error("kt-mc-join: direct mode delivers through the BAR only (push)");
+  q->parallel_for<McCopyResult>(sycl::range<1>(nx), [=](sycl::id<1> idx) { dy[idx[0]] = src[idx[0]]; });
+}
+
+// Early all-reduce (every rank): y already holds the all-reduced GPU partials; wait for this rank's done word, then
+// y += the CPU output that rank 0's proxy wrote into this rank's device memory. Counter 3 must be bumped once per layer.
+class McEarlyAdd;
+void early_add(intptr_t queue_ptr, int id, uintptr_t y_dev, int n_tokens, int64_t max_polls) {
+  auto* q = reinterpret_cast<sycl::queue*>(queue_ptr);
+  Join& m = join(id);
+  if (!m.early_ar) throw std::runtime_error("kt-mc-join: early_add needs an early-all-reduce join");
+  if (n_tokens <= 0 || n_tokens > m.max_tokens) throw std::runtime_error("kt-mc-join: token count out of range");
+  enqueue_wait(q, m, 3, max_polls);
+  const size_t nx = static_cast<size_t>(n_tokens) * m.hidden;
+  auto* dy = reinterpret_cast<uint16_t*>(y_dev);
+  const uint8_t* cbase = m.devmem + kPage + 2 * m.slot_bytes;
+  const size_t sb = m.slot_bytes;
+  const uint32_t* dev = m.dev;
+  q->parallel_for<McEarlyAdd>(sycl::range<1>(nx), [=](sycl::id<1> idx) {
+    const size_t i = idx[0];
+    const auto* co = reinterpret_cast<const uint16_t*>(cbase + (dev[3] & 1u) * sb);
+    dy[i] = f32_to_bf16(bf16_to_f32(dy[i]) + bf16_to_f32(co[i]));
+  });
+}
+
+// Test helpers. gen_partial: y = this rank's pattern for the NEXT partial sequence (call before publish_partial).
+// For kGi joins and plain all-reduce runs pass seq_counter=0 (submit, rank 0) or a rank-local counter tensor.
+void gen_partial(intptr_t queue_ptr, int id, uintptr_t y_dev, int n_tokens, int layer, int tag, int counter, int ahead) {
+  auto* q = reinterpret_cast<sycl::queue*>(queue_ptr);
+  Join& m = join(id);
+  const size_t nx = static_cast<size_t>(n_tokens) * m.hidden;
+  auto* dy = reinterpret_cast<uint16_t*>(y_dev);
+  uint32_t* dev = m.dev;
+  q->parallel_for<McGen>(sycl::range<1>(nx), [=](sycl::id<1> idx) {
+    const uint32_t s = dev[counter] + static_cast<uint32_t>(ahead);
+    dy[idx[0]] = f32_to_bf16(pattern(static_cast<uint32_t>(tag), layer, s, static_cast<uint32_t>(idx[0])));
+  });
+}
+
+// verify: compare y with the expected sum for sequence dev[counter]. exp_mode 0: (sum of rank partials) + cpu,
+// 1: bf16(p0 + cpu) + sum of the other ranks' partials (kGi then all-reduce), 2: sum of rank partials only.
+// has_cpu=0 drops the CPU term. Mismatches and checks accumulate in dev[4], dev[5].
+void verify(intptr_t queue_ptr, int id, uintptr_t y_dev, int n_tokens, int layer, int world, int exp_mode, int counter,
+            bool has_cpu) {
+  auto* q = reinterpret_cast<sycl::queue*>(queue_ptr);
+  Join& m = join(id);
+  const size_t nx = static_cast<size_t>(n_tokens) * m.hidden;
+  const auto* dy = reinterpret_cast<const uint16_t*>(y_dev);
+  uint32_t* dev = m.dev;
+  q->parallel_for<McVerify>(sycl::range<1>(nx), [=](sycl::id<1> idx) {
+    const uint32_t i = static_cast<uint32_t>(idx[0]);
+    const uint32_t s = dev[counter];
+    const float c = has_cpu ? bf16_to_f32(f32_to_bf16(pattern(kCpuTag, layer, s, i))) : 0.0f;
+    float acc = 0.0f;
+    uint16_t e;
+    if (exp_mode == 3) {  // all-reduce of the GPU partials first, then + cpu on every rank
+      for (int r = 0; r < world; ++r) acc += bf16_to_f32(f32_to_bf16(pattern(r, layer, s, i)));
+      e = f32_to_bf16(bf16_to_f32(f32_to_bf16(acc)) + c);
+    } else if (exp_mode == 1) {
+      acc = bf16_to_f32(f32_to_bf16(bf16_to_f32(f32_to_bf16(pattern(0, layer, s, i))) + c));
+      for (int r = 1; r < world; ++r) acc += bf16_to_f32(f32_to_bf16(pattern(r, layer, s, i)));
+      e = f32_to_bf16(acc);
+    } else {
+      for (int r = 0; r < world; ++r) acc += bf16_to_f32(f32_to_bf16(pattern(r, layer, s, i)));
+      if (exp_mode == 0) acc += c;
+      e = f32_to_bf16(acc);
+    }
+    if (dy[i] != e) {
+      DevAtomic b(dev[4]);
+      b.fetch_add(1u);
+    }
+    if (i == 0) {
+      DevAtomic k(dev[5]);
+      k.fetch_add(1u);
+    }
+  });
+}
+
+// Bump a device counter (for runs without a join kernel that advances it, e.g. plain all-reduce).
+class McBump;
+void bump(intptr_t queue_ptr, int id, int counter) {
+  auto* q = reinterpret_cast<sycl::queue*>(queue_ptr);
+  uint32_t* dev = join(id).dev;
+  q->single_task<McBump>([=] { dev[counter] += 1; });
+}
+
+// Microbenchmark of the CPU sum on the calling thread: returns ns per call (median of reps).
+int64_t bench_reduce(int64_t elems, int nsrc, int reps) {
+  std::vector<std::vector<uint16_t>> src(nsrc, std::vector<uint16_t>(elems));
+  for (int k = 0; k < nsrc; ++k)
+    for (int64_t i = 0; i < elems; ++i) src[k][i] = f32_to_bf16(pattern(k, 0, 1, static_cast<uint32_t>(i)));
+  std::vector<uint16_t> dst(elems);
+  const uint16_t* p[kMaxWorld + 1];
+  for (int k = 0; k < nsrc; ++k) p[k] = src[k].data();
+  std::vector<uint64_t> t(reps);
+  for (int r = 0; r < reps; ++r) {
+    const uint64_t a = now_ns();
+    reduce_bf16(dst.data(), p, nsrc, static_cast<size_t>(elems));
+    t[r] = now_ns() - a;
+  }
+  std::sort(t.begin(), t.end());
+  return static_cast<int64_t>(t[reps / 2]);
+}
+
+std::map<std::string, int64_t> stats(int id) {
+  Join& m = join(id);
+  uint32_t d[8] = {0};
+  sycl::queue q(m.ctx, m.ctx.get_devices()[0]);
+  q.memcpy(d, m.dev, sizeof(d)).wait();
+  auto put = [](std::map<std::string, int64_t>& o, const char* k, const Stat& s) {
+    o[std::string(k) + "_n"] = static_cast<int64_t>(s.n.load());
+    o[std::string(k) + "_ns"] = static_cast<int64_t>(s.ns.load());
+    o[std::string(k) + "_max"] = static_cast<int64_t>(s.mx.load());
+    o[std::string(k) + "_over"] = static_cast<int64_t>(s.over.load());
+  };
+  std::map<std::string, int64_t> o{{"served", static_cast<int64_t>(m.served.load())},
+                                   {"errors", static_cast<int64_t>(m.errors.load())},
+                                   {"parks", static_cast<int64_t>(m.parks.load())},
+                                   {"inner_timeouts", static_cast<int64_t>(m.timeouts.load())},
+                                   {"dev_submit", d[0]},
+                                   {"dev_polls", d[1]},
+                                   {"dev_timeouts", d[2]},
+                                   {"dev_partial", d[3]},
+                                   {"bad", d[4]},
+                                   {"checked", d[5]},
+                                   {"dev_ahead", d[7]},
+                                   {"push", m.push ? 1 : 0},
+                                   {"mode", m.mode}};
+  if (m.hdr != nullptr) {
+    for (int r = 0; r < m.world; ++r) {
+      o["hdr_pseq" + std::to_string(r)] = __atomic_load_n(&m.hdr->pseq[r].v[0], __ATOMIC_ACQUIRE);
+      o["hdr_ntok" + std::to_string(r)] = m.hdr->pseq[r].v[1];
+      o["exp_ready" + std::to_string(r)] = m.hdr->exp[r].v[0];
+      o["remote_mapped" + std::to_string(r)] = m.remote_map[r] != nullptr ? 1 : 0;
+    }
+    o["shm_gpu_eq_cpu"] = m.shm_gpu == m.shm ? 1 : 0;
+  }
+  o["submit_word"] = __atomic_load_n(m.submit, __ATOMIC_ACQUIRE);
+  o["done_word"] = __atomic_load_n(m.done, __ATOMIC_ACQUIRE);
+  o["direct"] = m.direct ? 1 : 0;
+  o["keepwarm_helpers"] = static_cast<int64_t>(m.helpers.size());
+  o["proxy_cpu"] = m.proxy_cpu;
+  o["reducer_cpu"] = m.reducer_cpu;
+  o["rank"] = m.rank;
+  put(o, "cpu", m.st_cpu);
+  put(o, "wait_partials", m.st_wait_partials);
+  put(o, "reduce", m.st_reduce);
+  put(o, "push", m.st_push);
+  put(o, "copy", m.st_copy);
+  put(o, "wait_y", m.st_wait_y);
+  put(o, "total", m.st_total);
+  put(o, "presum", m.st_presum);
+  put(o, "wait_peers", m.st_wait_presum);
+  o["reducer"] = m.reducer.joinable() ? 1 : 0;
+  o["writers"] = m.n_writers;
+  put(o, "wr", m.st_wr);
+  put(o, "wr_wait", m.st_wr_wait);
+  o["wr_claim"] = m.wr_claim ? 1 : 0;
+  o["wr_wait_mode"] = m.wr_wait_mode;
+  o["wr_cards"] = static_cast<int64_t>(m.wr_cards.load());
+  {  // busy cores per role since reset_stats (thread CPU time / wall time)
+    const double wall = static_cast<double>(now_ns() - m.cpu_base_wall);
+    auto busy = [&](uint64_t now, uint64_t base) { return wall > 0 && now >= base ? (now - base) / wall : 0.0; };
+    auto ppm = [](double v) { return static_cast<int64_t>(v * 1e6); };
+    o["busy_proxy_ppm"] = ppm(busy(thread_cpu_ns(m.proxy), m.cpu_base_proxy));
+    o["busy_reducer_ppm"] = ppm(busy(thread_cpu_ns(m.reducer), m.cpu_base_reducer));
+    double w = 0;
+    for (size_t i = 0; i < m.writers.size(); ++i) w += busy(thread_cpu_ns(m.writers[i]), m.cpu_base_wr[i]);
+    o["busy_writers_ppm"] = ppm(w);
+    o["busy_wall_us"] = static_cast<int64_t>(wall * 1e-3);
+  }
+  put(o, "d1", m.st_d1);
+  put(o, "d2", m.st_d2);
+  put(o, "d3", m.st_d3);
+  return o;
+}
+
+void reset_stats(int id) {
+  Join& m = join(id);
+  for (Stat* s : {&m.st_cpu, &m.st_wait_partials, &m.st_reduce, &m.st_push, &m.st_copy, &m.st_wait_y, &m.st_total,
+                  &m.st_d1, &m.st_d2, &m.st_d3, &m.st_presum, &m.st_wait_presum, &m.st_wr, &m.st_wr_wait}) {
+    s->n.store(0);
+    s->ns.store(0);
+    s->mx.store(0);
+    s->over.store(0);
+  }
+  m.parks.store(0);
+  m.wr_cards.store(0);
+  m.cpu_base_proxy = thread_cpu_ns(m.proxy);
+  m.cpu_base_reducer = thread_cpu_ns(m.reducer);
+  if (m.cpu_base_wr.size() < m.writers.size()) m.cpu_base_wr.assign(m.writers.size(), 0);
+  for (size_t i = 0; i < m.writers.size(); ++i) m.cpu_base_wr[i] = thread_cpu_ns(m.writers[i]);
+  m.cpu_base_wall = now_ns();
+  sycl::queue q(m.ctx, m.ctx.get_devices()[0]);
+  uint32_t z[2] = {0, 0};
+  q.memcpy(m.dev + 4, z, sizeof(z)).wait();
+}
+
+void shutdown() {
+  for (auto& m : g_joins) {
+    m->stop.store(true);
+    if (m->proxy.joinable()) m->proxy.join();
+    if (m->reducer.joinable()) m->reducer.join();
+    for (auto& h : m->helpers)
+      if (h.joinable()) h.join();
+    for (auto& h : m->writers)
+      if (h.joinable()) h.join();
+    if (m->shm_owner && !m->shm_name.empty()) (void)shm_unlink(m->shm_name.c_str());
+  }
+}
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.doc() = "Multi-card hybrid MoE join: CPU-side reduction of TP partials pushed into each card (PoC)";
+  m.def("create", &create, py::arg("queue_ptr"), py::arg("max_tokens"), py::arg("hidden"), py::arg("topk"),
+        py::arg("rank"), py::arg("world"), py::arg("mode"), py::arg("cpu_experts"), py::arg("shm_name"),
+        py::arg("shm_create"), py::arg("push"), py::arg("proxy_cpu"), py::arg("direct"), py::arg("early_ar") = false);
+  m.def("early_add", &early_add);
+  m.def("connect", &connect);
+  m.def("register_layer", &register_layer);
+  m.def("set_work", &set_work, "0 serve (registered CPU experts), 1 zeros, 2 test pattern + spin dummy_ns");
+  m.def("dispatch", &dispatch);
+  m.def("publish_partial", &publish_partial);
+  m.def("combine_add", &combine_add);
+  m.def("wait_result", &wait_result);
+  m.def("gen_partial", &gen_partial);
+  m.def("verify", &verify);
+  m.def("bump", &bump);
+  m.def("stats", &stats);
+  m.def("bench_reduce", &bench_reduce);
+  m.def("reset_stats", &reset_stats);
+  m.def("shutdown", &shutdown, py::call_guard<py::gil_scoped_release>());
+}

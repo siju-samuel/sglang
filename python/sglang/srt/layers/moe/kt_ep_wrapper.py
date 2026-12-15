@@ -7,13 +7,22 @@ for any MoE quantization method. It coordinates parallel execution of GPU expert
 (using any quantization method) and CPU experts (using AMX/AVX instructions).
 """
 
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
 import torch
 
 from sglang.srt.arg_groups.model_override_base import model_config_of
+from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.base_config import FusedMoEMethodBase
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    eager_on_graph,
+)
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+    is_in_breakable_cuda_graph,
+)
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
@@ -114,6 +123,19 @@ def mask_cpu_expert_ids(topk_ids: torch.Tensor, num_gpu_experts: int) -> torch.T
     return topk_ids
 
 
+# One kt_mc_join per process, shared by every MoE layer (created on first use).
+_TP_JOIN_ID: Optional[int] = None
+
+
+def _current_stream_handle(device: torch.device) -> int:
+    # kt-kernel orders its CPU work on this raw handle: a sycl::queue* on XPU,
+    # a cudaStream_t on CUDA and ROCm.
+    stream = torch.get_device_module(device).current_stream(device)
+    if device.type == "xpu":
+        return stream.sycl_queue
+    return stream.cuda_stream
+
+
 class KTEPWrapperMethod(FusedMoEMethodBase):
     """Wrapper for any MoE quantization method to enable CPU-GPU expert parallelism.
 
@@ -158,6 +180,16 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
 
         # KT wrapper will be initialized in create_weights
         self.wrapper: Optional[KTMoEWrapper] = None
+
+        # GPU-initiated hand-off (XPU): token limit, poll bound and the mailbox id once created.
+        self._gi_max_tokens = envs.SGLANG_KT_GPU_INITIATED_MAX_TOKENS.get()
+        self._gi_max_polls = envs.SGLANG_KT_GPU_INITIATED_MAX_POLLS.get()
+        self._gi_mailbox: Optional[int] = None
+        self._tp_join = envs.SGLANG_KT_ENABLE_TP_JOIN.get()
+        self._tp_join_early_ar = envs.SGLANG_KT_USE_EARLY_ALL_REDUCE.get()
+        self._tp_join_handoff = envs.SGLANG_KT_USE_TP_JOIN_HANDOFF.get()
+        self._tp_join_concurrent_ar = envs.SGLANG_TEST_KT_CONCURRENT_ALL_REDUCE.get()
+        self._tp_join_layers: set = set()
 
     def create_weights(
         self,
@@ -219,7 +251,8 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
                 num_experts_per_tok=num_experts_per_tok,
                 hidden_size=hidden_size,
                 moe_intermediate_size=intermediate_size_full,
-                num_gpu_experts=self.num_gpu_experts,
+                # Physical ids, matching mask_cpu_expert_ids and the weight loader's prefix.
+                gpu_experts_mask=torch.arange(num_experts) < self.num_gpu_experts,
                 cpuinfer_threads=self.kt_config.cpuinfer_threads,
                 threadpool_count=self.kt_config.threadpool_count,
                 weight_path=self.kt_config.weight_path,
@@ -240,7 +273,7 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
 
         # 2. Load CPU weights using KT wrapper
         if self.tp_rank == 0 and self.wrapper is not None:
-            torch.cuda.synchronize()
+            current_platform.synchronize()
 
             # Get expert location metadata for CPU expert mapping
             from sglang.srt.eplb.expert_location import (
@@ -302,7 +335,7 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
 
         # Submit forward task to CPU (non-blocking)
         self.wrapper.submit_forward(
-            x, topk_ids, topk_weights, torch.cuda.current_stream(x.device).cuda_stream
+            x, topk_ids, topk_weights, _current_stream_handle(x.device)
         )
 
     def sync(self, x: torch.Tensor) -> torch.Tensor:
@@ -320,9 +353,7 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
             return torch.zeros_like(x)
 
         # Wait for CPU computation and retrieve results
-        return self.wrapper.sync_forward(
-            x, torch.cuda.current_stream(x.device).cuda_stream
-        )
+        return self.wrapper.sync_forward(x, _current_stream_handle(x.device))
 
     def apply(
         self,
@@ -346,10 +377,245 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
         from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
         from sglang.srt.layers.moe.topk import TopKOutputChecker
 
+        layer.kt_output_reduced = False
         if TopKOutputChecker.format_is_bypassed(dispatch_output.topk_output):
             dispatch_output = dispatch_output._replace(
                 topk_output=dispatch_output.topk_output.to_standard()
             )
+
+        if is_in_breakable_cuda_graph():
+            # The CPU experts' submit and sync are host work: the whole MoE step runs as
+            # an eager break between captured graph segments.
+            assert dispatch_output.hidden_states_scale is None, (
+                "KT EP: breakable graphs need unquantized MoE inputs"
+            )
+            topk_output = dispatch_output.topk_output
+            out = torch.empty_like(dispatch_output.hidden_states)
+            self._run_eager_into(
+                layer,
+                dispatch_output.hidden_states,
+                topk_output.topk_weights,
+                topk_output.topk_ids,
+                topk_output.router_logits,
+                out,
+            )
+            return StandardCombineInput(hidden_states=out)
+
+        return StandardCombineInput(
+            hidden_states=self._forward_hybrid(layer, dispatch_output)
+        )
+
+    def _run_eager_into_impl(
+        self, layer, hidden_states, topk_weights, topk_ids, router_logits, out
+    ) -> None:
+        # A break replays with the flat tensors it was captured with; rebuild the dispatch
+        # output from them and fill the captured output buffer in place.
+        from sglang.srt.layers.moe.token_dispatcher import StandardDispatchOutput
+        from sglang.srt.layers.moe.topk import StandardTopKOutput
+
+        dispatch_output = StandardDispatchOutput(
+            hidden_states=hidden_states,
+            hidden_states_scale=None,
+            topk_output=StandardTopKOutput(
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                router_logits=router_logits,
+            ),
+        )
+        out.copy_(self._forward_hybrid(layer, dispatch_output))
+
+    _run_eager_into = eager_on_graph(True)(_run_eager_into_impl)
+
+    def _use_gpu_initiated(self, dispatch_output: "StandardDispatchOutput") -> bool:
+        x = dispatch_output.hidden_states
+        return (
+            self._gi_max_tokens > 0
+            and self.tp_rank == 0
+            and self.wrapper is not None
+            and x.device.type == "xpu"
+            and x.dtype == torch.bfloat16
+            and dispatch_output.hidden_states_scale is None
+            and x.numel() // x.shape[-1] <= self._gi_max_tokens
+        )
+
+    def _forward_gpu_initiated(
+        self, layer: torch.nn.Module, dispatch_output: "StandardDispatchOutput"
+    ) -> torch.Tensor:
+        # The CPU experts are handed over and collected by GPU kernels through a mailbox
+        # in host memory: no host callback, event or copy command, so the step is plain
+        # queue work and records into a full graph. A CPU thread in kt_gi_mailbox serves
+        # the mailbox with this layer's kt-kernel experts.
+        import kt_gi_mailbox
+
+        x = dispatch_output.hidden_states.contiguous()
+        topk_output = dispatch_output.topk_output
+        topk_ids = topk_output.topk_ids
+        topk_weights = topk_output.topk_weights.to(torch.float32).contiguous()
+        num_tokens = x.numel() // x.shape[-1]
+        queue = _current_stream_handle(x.device)
+        if self._gi_mailbox is None:
+            self._gi_mailbox = kt_gi_mailbox.create(
+                queue, self._gi_max_tokens, x.shape[-1], topk_ids.shape[-1]
+            )
+            kt_gi_mailbox.register_layer(
+                self._gi_mailbox,
+                self.kt_config.layer_idx,
+                *self.wrapper.moe.forward_entry(),
+            )
+
+        # Dispatch reads the ids before the mask below rewrites them in place: both are
+        # commands on the same in-order queue.
+        assert topk_ids.is_contiguous() and topk_ids.dtype in (torch.int32, torch.int64)
+        kt_gi_mailbox.dispatch(
+            queue,
+            self._gi_mailbox,
+            self.kt_config.layer_idx,
+            x.data_ptr(),
+            topk_ids.data_ptr(),
+            8 * topk_ids.element_size(),
+            topk_weights.data_ptr(),
+            num_tokens,
+        )
+
+        masked_topk_ids = mask_cpu_expert_ids(topk_ids, self.num_gpu_experts)
+        masked_dispatch_output = dispatch_output._replace(
+            topk_output=topk_output._replace(topk_ids=masked_topk_ids)
+        )
+        output = self.gpu_method.apply(layer, masked_dispatch_output).hidden_states
+        if output.dtype != torch.bfloat16 or not output.is_contiguous():
+            output = output.to(torch.bfloat16).contiguous()
+
+        # Waits (bounded) for the CPU experts and adds their output in place.
+        kt_gi_mailbox.combine(
+            queue, self._gi_mailbox, output.data_ptr(), num_tokens, self._gi_max_polls
+        )
+        return output
+
+    def _use_tp_join(self, dispatch_output: "StandardDispatchOutput") -> bool:
+        # Same answer on every TP rank: rank 0 always holds the CPU experts.
+        x = dispatch_output.hidden_states
+        return (
+            self._tp_join
+            and self._gi_max_tokens > 0
+            and get_parallel().moe_tp_size > 1
+            and (self.tp_rank != 0 or self.wrapper is not None)
+            and x.device.type == "xpu"
+            and x.dtype == torch.bfloat16
+            and dispatch_output.hidden_states_scale is None
+            and 0 < x.numel() // x.shape[-1] <= self._gi_max_tokens
+        )
+
+    def _tp_join_id(self, x: torch.Tensor, topk: int) -> int:
+        global _TP_JOIN_ID
+        if _TP_JOIN_ID is not None:
+            return _TP_JOIN_ID
+        import kt_mc_join
+
+        from sglang.srt.distributed.parallel_state import get_moe_tp_group
+
+        group = get_moe_tp_group()
+        rank, world = group.rank_in_group, group.world_size
+        names = [f"/ktmc_sglang_{os.getpid()}" if rank == 0 else None]
+        torch.distributed.broadcast_object_list(
+            names, src=group.ranks[0], group=group.cpu_group
+        )
+        queue = _current_stream_handle(x.device)
+        if self._tp_join_handoff:
+            # kGi (0) on rank 0 only: its proxy runs the CPU experts and writes their output to host
+            # memory; the GPU adds it and the all-reduce follows. No shared segment, no peer regions.
+            jid = -1
+            if rank == 0:
+                jid = kt_mc_join.create(
+                    queue, self._gi_max_tokens, x.shape[-1], topk, rank, world, 0,
+                    True, "", False, True, -1, False, False,
+                )
+            _TP_JOIN_ID = jid
+            return jid
+
+        def create():
+            # kFused (1), direct, results pushed into each card; proxy cores from KT_MC_PROXY_CPU.
+            # early_ar: no host reduction, the proxy writes only the CPU output into each card.
+            return kt_mc_join.create(
+                queue, self._gi_max_tokens, x.shape[-1], topk, rank, world, 1,
+                rank == 0, names[0], rank == 0, True, -1, True, self._tp_join_early_ar,
+            )
+
+        jid = create() if rank == 0 else None
+        torch.distributed.barrier(group=group.cpu_group)
+        if rank != 0:
+            jid = create()
+        torch.distributed.barrier(group=group.cpu_group)
+        if rank == 0:
+            kt_mc_join.connect(jid)
+        torch.distributed.barrier(group=group.cpu_group)
+        _TP_JOIN_ID = jid
+        return jid
+
+    def _forward_tp_join(
+        self, layer: torch.nn.Module, dispatch_output: "StandardDispatchOutput"
+    ) -> torch.Tensor:
+        # Every rank hands its GPU-expert partial to the join; rank 0's proxy runs the CPU
+        # experts while a reducer thread sums the partials, and both land in every card's
+        # memory with a done word there. The output is the full MoE sum: no all-reduce.
+        import kt_mc_join
+
+        x = dispatch_output.hidden_states.contiguous()
+        topk_output = dispatch_output.topk_output
+        topk_ids = topk_output.topk_ids
+        num_tokens = x.numel() // x.shape[-1]
+        queue = _current_stream_handle(x.device)
+        jid = self._tp_join_id(x, topk_ids.shape[-1])
+        layer_idx = self.kt_config.layer_idx
+        if self._tp_join_early_ar:
+            kt_mc_join.bump(queue, jid, 3)
+        if self.tp_rank == 0:
+            if layer_idx not in self._tp_join_layers:
+                kt_mc_join.register_layer(jid, layer_idx, *self.wrapper.moe.forward_entry())
+                self._tp_join_layers.add(layer_idx)
+            topk_weights = topk_output.topk_weights.to(torch.float32).contiguous()
+            assert topk_ids.is_contiguous() and topk_ids.dtype in (torch.int32, torch.int64)
+            kt_mc_join.dispatch(
+                queue, jid, layer_idx, x.data_ptr(), topk_ids.data_ptr(),
+                8 * topk_ids.element_size(), topk_weights.data_ptr(), num_tokens,
+            )
+
+        masked_topk_ids = mask_cpu_expert_ids(topk_ids, self.num_gpu_experts)
+        masked_dispatch_output = dispatch_output._replace(
+            topk_output=topk_output._replace(topk_ids=masked_topk_ids)
+        )
+        output = self.gpu_method.apply(layer, masked_dispatch_output).hidden_states
+        if output.dtype != torch.bfloat16 or not output.is_contiguous():
+            output = output.to(torch.bfloat16).contiguous()
+        if self._tp_join_handoff:
+            # Today's order through the join: rank 0 adds the CPU output, then the all-reduce.
+            from sglang.srt.distributed import tensor_model_parallel_all_reduce
+
+            if self._tp_join_concurrent_ar:
+                # Test only: the same all-reduce early reduction runs during the CPU step, discarded.
+                tensor_model_parallel_all_reduce(output.clone())
+            if self.tp_rank == 0:
+                kt_mc_join.combine_add(queue, jid, output.data_ptr(), num_tokens, self._gi_max_polls)
+            output = tensor_model_parallel_all_reduce(output)
+        elif self._tp_join_early_ar:
+            # The GPUs reduce their partials while the CPU experts run; each then adds the CPU
+            # output that rank 0's proxy wrote into its own memory.
+            from sglang.srt.distributed import tensor_model_parallel_all_reduce
+
+            output = tensor_model_parallel_all_reduce(output)
+            kt_mc_join.early_add(queue, jid, output.data_ptr(), num_tokens, self._gi_max_polls)
+        else:
+            kt_mc_join.publish_partial(queue, jid, layer_idx, output.data_ptr(), num_tokens)
+            kt_mc_join.wait_result(queue, jid, output.data_ptr(), num_tokens, self._gi_max_polls)
+        layer.kt_output_reduced = True
+        return output
+
+    def _forward_hybrid(
+        self, layer: torch.nn.Module, dispatch_output: "StandardDispatchOutput"
+    ) -> torch.Tensor:
+        if self._use_tp_join(dispatch_output):
+            return self._forward_tp_join(layer, dispatch_output)
+        if self._use_gpu_initiated(dispatch_output):
+            return self._forward_gpu_initiated(layer, dispatch_output)
 
         x = dispatch_output.hidden_states
         topk_output = dispatch_output.topk_output
@@ -378,8 +644,7 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
         if self.tp_rank == 0:
             cpu_output = self.sync(x)
             output = output + cpu_output
-
-        return StandardCombineInput(hidden_states=output)
+        return output
 
     def __getattr__(self, name: str):
         """Delegate attribute access to the wrapped GPU method.

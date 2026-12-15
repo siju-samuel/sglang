@@ -18,6 +18,7 @@ No torch.compile.
 
 from __future__ import annotations
 
+import dataclasses
 from contextlib import contextmanager, nullcontext
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
@@ -62,6 +63,27 @@ if TYPE_CHECKING:
         BaseCudaGraphRunner,
     )
     from sglang.srt.model_executor.runner.shape_key import ShapeKey
+
+
+def _is_dataclass_output(output: Any) -> bool:
+    # Decode bodies return a LogitsProcessorOutput dataclass, not a bare tensor.
+    return dataclasses.is_dataclass(output) and not isinstance(output, type)
+
+
+def _dataclass_tensors(output: Any) -> Dict[str, torch.Tensor]:
+    """The set fields of a dataclass output, which must all be row-major tensors."""
+    tensors = {}
+    for field in dataclasses.fields(output):
+        value = getattr(output, field.name)
+        if value is None:
+            continue
+        if not torch.is_tensor(value):
+            raise TypeError(
+                f"Unsupported BCG output field {type(output).__name__}."
+                f"{field.name}: {type(value)}"
+            )
+        tensors[field.name] = value
+    return tensors
 
 
 class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend):
@@ -220,6 +242,9 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
             return min([cap, *rows])
         if isinstance(output, (list, tuple)) and output:
             return min(self._output_rows(o, cap) for o in output if o is not None)
+        if _is_dataclass_output(output):
+            rows = [t.shape[0] for t in _dataclass_tensors(output).values()]
+            return min([cap, *rows])
         return cap
 
     def _alloc_full_buffer(self, output: Any, size: int) -> Any:
@@ -239,6 +264,14 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
             return tuple(self._alloc_full_buffer(o, size) for o in output)
         if isinstance(output, list):
             return [self._alloc_full_buffer(o, size) for o in output]
+        if _is_dataclass_output(output):
+            return dataclasses.replace(
+                output,
+                **{
+                    name: t.new_empty((size, *t.shape[1:]))
+                    for name, t in _dataclass_tensors(output).items()
+                },
+            )
         raise TypeError(f"Unsupported BCG output type: {type(output)}")
 
     def _slice_output(self, output: Any, num_tokens: int) -> Any:
@@ -252,6 +285,14 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
             return tuple(self._slice_output(item, num_tokens) for item in output)
         if isinstance(output, list):
             return [self._slice_output(item, num_tokens) for item in output]
+        if _is_dataclass_output(output):
+            return dataclasses.replace(
+                output,
+                **{
+                    name: t[:num_tokens]
+                    for name, t in _dataclass_tensors(output).items()
+                },
+            )
         raise TypeError(f"Unsupported BCG output type: {type(output)}")
 
     def _copy_output_to_buffer(
@@ -290,6 +331,17 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                 )
             for item, buffer in zip(output, output_buffer):
                 self._copy_output_to_buffer(item, buffer, num_tokens)
+            return
+        if _is_dataclass_output(output) and type(output) is type(output_buffer):
+            tensors = _dataclass_tensors(output)
+            buffers = _dataclass_tensors(output_buffer)
+            if tensors.keys() != buffers.keys():
+                raise ValueError(
+                    "BCG output fields changed between capture sizes: "
+                    f"{tensors.keys()} != {buffers.keys()}"
+                )
+            for name, tensor in tensors.items():
+                self._copy_output_to_buffer(tensor, buffers[name], num_tokens)
             return
         raise TypeError(
             "Unsupported BCG output buffer pair: "
