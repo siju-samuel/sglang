@@ -1,0 +1,19 @@
+\begin{table}[t]\centering\footnotesize\setlength{\tabcolsep}{2pt}
+\caption{The end-to-end sessions. GPUs: count (set of four GPUs, two per socket, 1 or 2); rounds: launches per
+configuration and their order; today: the GPU-initiated hand-off on rank 0, then the all-reduce; control: today's
+order through the extension (rank 0 adds the CPU output, then the all-reduce).}
+\label{tab:sessions}
+\begin{tabular}{@{}l>{\raggedright\arraybackslash}p{0.12\columnwidth}>{\raggedright\arraybackslash}p{0.16\columnwidth}>{\raggedright\arraybackslash}p{0.16\columnwidth}>{\raggedright\arraybackslash}p{0.33\columnwidth}l@{}}
+\toprule
+ & GPUs & build & rounds & configurations & batch\\
+\midrule
+A & 1, 2 & first & \EARounds, same order & one GPU; today; host reduction & 1\\
+B & 2 & two-GPU & \EBRounds, same order & today; host; early & 1\\
+C & 2, 4 (1) & more GPUs & \ECRounds, rotated & today, early on 2 and 4; host on 4 & 1\\
+D & 4 (2) & final & \EDRounds, mirrored & today; early; early + helpers & 1, 8, 16\\
+E & 4 (2) & final + statistics & 3, rotated & today; early; early + helpers, two margins & 1, 8, 16\\
+F & 4 (2) & as E & 6, Williams & today; early; control & 1, 8, 16\\
+G & 4 (1) & copy switches & 3 of 4 Williams rows & control, element-wise and 16-byte; early, 16-byte; 16-byte + all-reduce & 1, 8, 16\\
+\bottomrule
+\end{tabular}
+\end{table}

@@ -1,0 +1,23 @@
+\begin{figure}[t]\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.92\columnwidth, height=5.2cm, xlabel={CPU step $t_c$ (\textmu s)}, ylabel={saving over today's order (\textmu s per layer)},
+  legend style={at={(0.98,0.02)},anchor=south east,font=\scriptsize,draw=none,fill=none},
+  xlabel style={font=\footnotesize}, ylabel style={font=\footnotesize}, ticklabel style={font=\footnotesize}]
+\addplot[gray,thin,mark=none,forget plot] coordinates {(0,0) (200,0)};
+\addplot[color=host,dashed,mark=none, mark size=1.3pt] coordinates {(0,11.1) (25,11.1) (50,11.3) (75,11.1) (90,10.6) (100,10.4) (110,10.5) (125,10.5) (150,10.2) (200,10.6)};
+\addlegendentry{hand-off only (bound)}
+\addplot[color=ok,mark=diamond*,thick, mark size=1.3pt] coordinates {(0,1.7) (25,1.9) (50,2.0) (75,1.5) (90,8.0) (100,8.0) (110,8.1) (125,8.1) (150,7.9) (200,8.2)};
+\addlegendentry{early reduction (oneCCL)}
+\addplot[color=gpu!50,mark=triangle*, mark size=1.3pt] coordinates {(0,1.3) (25,1.3) (50,1.5) (75,1.5) (90,1.1) (100,0.8) (110,0.8) (125,0.9) (150,0.3) (200,0.9)};
+\addlegendentry{today (symm.)}
+\addplot[color=cpu,mark=*, mark size=1.3pt] coordinates {(0,-12.1) (25,-12.0) (50,-11.9) (75,-12.2) (90,-1.3) (100,7.3) (110,7.5) (125,7.5) (150,7.2) (200,7.6)};
+\addlegendentry{host reduction}
+\end{axis}
+\end{tikzpicture}
+\caption{CPU step swept across \CrossGpuUs\us{} of stand-in GPU work, 4 tokens, recorded graphs, 48 layers (mean
+of two mirrored repetitions): each design's saving over today's order with oneCCL (above zero: faster). The
+hand-off-only reference, which skips the all-reduce, bounds any reordering. Early reduction saves $t_d$ while the
+GPU branch is the longer one and comes within $t_o$ of the bound once the CPU step is; the host reduction loses until
+$t_c+t_o\ge t_g+t_r$.}
+\label{fig:cross}
+\end{figure}

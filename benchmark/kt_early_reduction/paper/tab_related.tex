@@ -1,0 +1,17 @@
+\begin{table}[t]\centering\footnotesize\setlength{\tabcolsep}{3pt}
+\caption{Where the CPU's term joins the sum over GPUs in hybrid CPU--GPU systems (all but PowerInfer serve MoE models).}
+\label{tab:related}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{0.30\columnwidth}>{\raggedright\arraybackslash}p{0.22\columnwidth}>{\raggedright\arraybackslash}p{0.42\columnwidth}@{}}
+\toprule
+System & GPUs split by & CPU term added \\
+\midrule
+Fiddler, HybriMoE, PowerInfer & -- (one GPU) & on that GPU; no sum over GPUs \\
+Ostinato, llama.cpp (layer split) & layers & on the layer's GPU; no sum over GPUs \\
+SGLang with KTransformers (today) & TP & on rank 0, before the all-reduce \\
+SGLang with KTransformers' expert deferral & TP & some experts' outputs on rank 0 in the next layer (changes the function) \\
+AdaOffload & TP over GPUs and NUMA nodes & on a GPU per node, before the all-reduce \\
+Alcor & EP & on the GPU, after the EP combine \\
+This work & TP & on every GPU, after the all-reduce \\
+\bottomrule
+\end{tabular}
+\end{table}

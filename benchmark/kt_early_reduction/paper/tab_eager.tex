@@ -1,0 +1,16 @@
+\begin{table}[t]\centering\small
+\caption{Eager execution, 4 tokens, no stand-in GPU work, \us{} per layer (median of 25 runs, mean of two
+repetitions).}
+\label{tab:eager}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+$t_c$ (\textmu s) & 0 & 25 & 100\\
+\midrule
+hand-off only & 23.7 & 41.3 & 117.2\\
++ oneCCL & 45.4 & 49.6 & 125.6\\
++ symm. one-shot & 77.8 & 77.8 & 125.6\\
+early (symm.) & 85.0 & 87.2 & 119.6\\
+join & 33.7 & 41.7 & 119.2\\
+\bottomrule
+\end{tabular}
+\end{table}

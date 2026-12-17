@@ -1,0 +1,21 @@
+\begin{table}[t]\centering\small\setlength{\tabcolsep}{3pt}
+\caption{Design steps: recorded graphs, 4 tokens, 4096-column stand-in GPU work, \us{} per layer (median of
+100 replays, one run, with the device check of every layer on, except in the hand-off-only reference). Last
+column: rank 1's cross-socket copy of its 16\,KB partial.}
+\label{tab:ablate}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+ & $t_c=0$ & $t_c=50$ & copy\\
+\midrule
+hand-off + oneCCL (today) & 48.0 & 78.8 & --\\
+hand-off + symm. & 46.5 & 77.3 & --\\
+host: two proxies via shared memory & 74.6 & 91.4 & 10.8\\
+host: reduce after the CPU experts & 53.8 & 73.2 & 2.1\\
+host reduction (reducer thread) & 54.4 & 69.0 & 2.1\\
+host reduction, ordinary stores & 60.6 & 69.1 & 9.1\\
+early, oneCCL & 46.1 & 70.8 & --\\
+early, symm. & 44.4 & 70.8 & --\\
+hand-off only (reference) & 35.4 & 66.9 & --\\
+\bottomrule
+\end{tabular}
+\end{table}

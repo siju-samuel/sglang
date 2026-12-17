@@ -1,0 +1,35 @@
+\begin{table}[!t]\centering\footnotesize\setlength{\tabcolsep}{3pt}\renewcommand{\arraystretch}{1.05}
+\caption{Terms and sessions.}
+\label{tab:glossary}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{0.25\columnwidth}>{\raggedright\arraybackslash}p{0.72\columnwidth}@{}}
+\toprule
+today's order & rank~0 adds the CPU output to its partial, then the MoE all-reduce (SGLang's order)\\
+early reduction & the GPU partials are all-reduced during the CPU step; the host writes the CPU output and a
+completion word into every GPU, which adds it\\
+host reduction & a host thread sums the partials during the CPU step and writes the sum into every GPU\\
+adaptive switch & early reduction up to a token threshold, today's order above it, chosen per captured batch size\\
+proxy alone & rank~0's proxy thread writes every GPU; the only delivery used end to end\\
+static owners, claimed delivery & helper threads share the writes, with fixed GPUs or claiming GPUs and sleeping
+until the CPU step nearly ends (Section~\ref{sec:scale})\\
+rest & the decode step outside its CPU expert steps, as a share of today's whole step; the gain we count where the
+routing is the model's own\\
+replayed routing & recorded expert choices replace the router's in every arm, so that every arm does the same expert
+work at every batch size (session R)\\
+no all-reduce & today's order without the MoE all-reduce; wrong outputs, used only to time the all-reduce\\
+broadcast, pull & the two simpler deliveries: a second all-reduce from rank~0's GPU, or every GPU reading the CPU
+output from host memory (Table~\ref{tab:alt})\\
+\midrule
+S, X & the main comparison on the first and second host: six balanced rounds, two and four GPUs, 1 to 16 requests
+(Table~\ref{tab:s})\\
+S8, X8 & the adaptive switch with a threshold of 8 on the first and second host, three rounds each\\
+Q & Qwen3-235B-A22B in FP8, which needs the CPU, 24 GPU experts, on four GPUs of the second host, six balanced
+rounds (Table~\ref{tab:b})\\
+R & the same model with 40 GPU experts and replayed routing; four balanced rounds
+(Table~\ref{tab:r})\\
+V & serving at two request rates and GSM8K on the second host, three rounds (Table~\ref{tab:v})\\
+Y & the two simpler deliveries in the microbenchmark, two to six GPUs of the first host (Table~\ref{tab:alt})\\
+H & SGLang's default host-orchestrated hand-off against today's order, one launch each, first host\\
+A to G & earlier builds and designs on the first host (Appendix~\ref{app:earlier})\\
+\bottomrule
+\end{tabular}
+\end{table}

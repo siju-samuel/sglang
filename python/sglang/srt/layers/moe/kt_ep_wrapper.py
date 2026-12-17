@@ -126,6 +126,116 @@ def mask_cpu_expert_ids(topk_ids: torch.Tensor, num_gpu_experts: int) -> torch.T
 # One kt_mc_join per process, shared by every MoE layer (created on first use).
 _TP_JOIN_ID: Optional[int] = None
 
+# Test only: routing replay and recording (SGLANG_TEST_KT_REPLAY_ROUTING, SGLANG_TEST_KT_RECORD_ROUTING).
+_REPLAY: dict = {"table": None, "by_dtype": {}, "offsets": None, "rows": None, "req_off": None}
+_RECORD: dict = {"chunks": {}, "count": {}, "saved": False}
+_REPLAY_REQ_SLOTS = 1 << 14  # request-pool slots the per-request offsets can address
+
+
+def _replay_request_offsets(device) -> torch.Tensor:
+    if _REPLAY["req_off"] is None:
+        _REPLAY["req_off"] = torch.zeros(_REPLAY_REQ_SLOTS, dtype=torch.int64, device=device)
+    return _REPLAY["req_off"]
+
+
+def set_replay_request_offsets(req_pool_indices, prompts, device) -> None:
+    """Host side, before an extend forward (SGLANG_TEST_KT_REPLAY_ROUTING_BY_REQUEST).
+
+    Stores each request's replay offset, a deterministic hash of its whole prompt, in its
+    request-pool slot, where the decode graphs gather it through the static req_pool_indices.
+    """
+    idx, val = [], []
+    for slot, ids in zip(req_pool_indices, prompts):
+        h = 0
+        for k, t in enumerate(ids):
+            h = (h * 1000003 + (int(t) + 1) * (k + 1)) & 0x7FFFFFFF
+        assert 0 <= slot < _REPLAY_REQ_SLOTS, slot
+        idx.append(int(slot))
+        val.append(h)
+    if idx:
+        off = _replay_request_offsets(device)
+        off.index_copy_(
+            0,
+            torch.tensor(idx, dtype=torch.int64).to(device, non_blocking=True),
+            torch.tensor(val, dtype=torch.int64).to(device, non_blocking=True),
+        )
+
+
+def set_replay_positions(positions: torch.Tensor, forward_batch=None) -> None:
+    """Called by the model once per forward: the replay rows of this forward's tokens.
+
+    Row (position + 977 * token index) mod rows of every layer's recorded table, or, with
+    SGLANG_TEST_KT_REPLAY_ROUTING_BY_REQUEST, row (position + the request's offset) mod rows. In
+    a captured graph `positions` and `req_pool_indices` are static buffers, so the rows are
+    recomputed on every replay.
+    """
+    if _REPLAY["table"] is None:
+        table = torch.load(envs.SGLANG_TEST_KT_REPLAY_ROUTING.get(), map_location="cpu")
+        assert table.dim() == 3, "routing table: [layers, rows, top-k]"
+        _REPLAY["table"] = table.to(device=positions.device, dtype=torch.int32).contiguous()
+        _REPLAY["offsets"] = 977 * torch.arange(1 << 16, device=positions.device, dtype=torch.int64)
+    pos = positions.view(-1)
+    n = pos.shape[0]
+    rows_n = _REPLAY["table"].shape[1]
+    fb = forward_batch
+    if (
+        envs.SGLANG_TEST_KT_REPLAY_ROUTING_BY_REQUEST.get()
+        and fb is not None
+        and fb.req_pool_indices is not None
+        and (fb.forward_mode.is_decode() or fb.forward_mode.is_extend())
+    ):
+        off = _replay_request_offsets(positions.device)
+        if fb.forward_mode.is_decode():
+            tok_req = fb.req_pool_indices.view(-1)[:n]  # one token per request
+        else:
+            lens = fb.extend_seq_lens_cpu
+            tok_req = torch.repeat_interleave(
+                fb.req_pool_indices.view(-1)[: len(lens)],
+                torch.tensor(lens, dtype=torch.int64).to(positions.device, non_blocking=True),
+                output_size=sum(lens),
+            )
+            if tok_req.shape[0] < n:  # padded tokens take slot 0
+                tok_req = torch.cat([tok_req, tok_req.new_zeros(n - tok_req.shape[0])])
+        assert tok_req.shape[0] == n, (tok_req.shape, n)
+        _REPLAY["rows"] = torch.remainder(
+            pos.to(torch.int64) + off.index_select(0, tok_req.to(torch.int64)), rows_n
+        )
+        return
+    _REPLAY["rows"] = torch.remainder(pos.to(torch.int64) + _REPLAY["offsets"][:n], rows_n)
+
+
+def _replay_routing(layer_idx: int, dispatch_output):
+    topk_output = dispatch_output.topk_output
+    ids = topk_output.topk_ids
+    rows = _REPLAY["rows"]
+    assert rows is not None and rows.shape[0] >= ids.shape[0], "replay rows not set for this forward"
+    table = _REPLAY["by_dtype"].get(ids.dtype)
+    if table is None:
+        table = _REPLAY["table"].to(ids.dtype)
+        _REPLAY["by_dtype"][ids.dtype] = table
+    assert table.shape[2] == ids.shape[1], "routing table recorded with another top-k"
+    new_ids = table[layer_idx].index_select(0, rows[: ids.shape[0]])
+    return dispatch_output._replace(topk_output=topk_output._replace(topk_ids=new_ids))
+
+
+def _record_routing(layer_idx: int, ids: torch.Tensor) -> None:
+    if ids.shape[0] > 64 or _RECORD["saved"]:  # decode steps only
+        return
+    want = envs.SGLANG_TEST_KT_RECORD_ROUTING_ROWS.get()
+    have = _RECORD["count"].get(layer_idx, 0)
+    if have < want:
+        _RECORD["chunks"].setdefault(layer_idx, []).append(ids.to("cpu", torch.int32))
+        _RECORD["count"][layer_idx] = have + ids.shape[0]
+    counts = _RECORD["count"]
+    if layer_idx == max(counts) and min(counts.values()) >= want:
+        table = torch.zeros(max(counts) + 1, want, ids.shape[1], dtype=torch.int32)
+        for l, chunks in _RECORD["chunks"].items():
+            table[l] = torch.cat(chunks)[:want]
+        path = envs.SGLANG_TEST_KT_RECORD_ROUTING.get()
+        torch.save(table, path)
+        _RECORD["saved"] = True
+        print(f"KT routing: recorded {want} decode rows of {len(counts)} layers to {path}", flush=True)
+
 
 def _current_stream_handle(device: torch.device) -> int:
     # kt-kernel orders its CPU work on this raw handle: a sycl::queue* on XPU,
@@ -187,9 +297,13 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
         self._gi_mailbox: Optional[int] = None
         self._tp_join = envs.SGLANG_KT_ENABLE_TP_JOIN.get()
         self._tp_join_early_ar = envs.SGLANG_KT_USE_EARLY_ALL_REDUCE.get()
+        self._tp_join_early_max = envs.SGLANG_KT_EARLY_ALL_REDUCE_MAX_TOKENS.get()
         self._tp_join_handoff = envs.SGLANG_KT_USE_TP_JOIN_HANDOFF.get()
         self._tp_join_concurrent_ar = envs.SGLANG_TEST_KT_CONCURRENT_ALL_REDUCE.get()
+        self._tp_join_skip_ar = envs.SGLANG_TEST_KT_SKIP_MOE_ALL_REDUCE.get()
         self._tp_join_layers: set = set()
+        self._replay_routing = envs.SGLANG_TEST_KT_REPLAY_ROUTING.get() is not None
+        self._record_routing = envs.SGLANG_TEST_KT_RECORD_ROUTING.get() is not None
 
     def create_weights(
         self,
@@ -280,11 +394,14 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
                 get_global_expert_location_metadata,
             )
 
-            physical_to_logical_map_cpu = (
-                get_global_expert_location_metadata()
-                .physical_to_logical_map_cpu[self.kt_config.layer_idx]
-                .contiguous()
-            )
+            metadata = get_global_expert_location_metadata()
+            if metadata is not None:
+                physical_to_logical_map_cpu = metadata.physical_to_logical_map_cpu[
+                    self.kt_config.layer_idx
+                ].contiguous()
+            else:
+                # A model without expert-location metadata (Mixtral): the trivial placement.
+                physical_to_logical_map_cpu = torch.arange(layer.num_experts)
             self.wrapper.load_weights(physical_to_logical_map_cpu)
 
     def create_moe_runner(
@@ -498,6 +615,8 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
             self._tp_join
             and self._gi_max_tokens > 0
             and get_parallel().moe_tp_size > 1
+            # the join is set up on the MoE TP group and reduces on the TP group: they must be one group
+            and get_parallel().moe_tp_size == get_parallel().tp_size
             and (self.tp_rank != 0 or self.wrapper is not None)
             and x.device.type == "xpu"
             and x.dtype == torch.bfloat16
@@ -547,6 +666,8 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
         torch.distributed.barrier(group=group.cpu_group)
         if rank == 0:
             kt_mc_join.connect(jid)
+            if self._tp_join_early_ar and self._tp_join_early_max > 0:
+                kt_mc_join.set_early_max_tokens(jid, self._tp_join_early_max)
         torch.distributed.barrier(group=group.cpu_group)
         _TP_JOIN_ID = jid
         return jid
@@ -554,9 +675,14 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
     def _forward_tp_join(
         self, layer: torch.nn.Module, dispatch_output: "StandardDispatchOutput"
     ) -> torch.Tensor:
-        # Every rank hands its GPU-expert partial to the join; rank 0's proxy runs the CPU
-        # experts while a reducer thread sums the partials, and both land in every card's
-        # memory with a done word there. The output is the full MoE sum: no all-reduce.
+        # Rank 0 dispatches the CPU experts to its proxy, then every rank computes its GPU-expert
+        # partial. Three orders follow (switches in environ.py):
+        #   handoff (control): rank 0 adds the CPU output from host memory, then the all-reduce;
+        #   early_ar: the all-reduce of the partials runs during the CPU step, and every rank adds
+        #     the CPU output that the proxy wrote into its own memory (above the token threshold,
+        #     if one is set, today's order through the same graph);
+        #   otherwise host reduction: a reducer thread sums the published partials and writes the
+        #     sum with the CPU output into every card's memory, so no all-reduce follows.
         import kt_mc_join
 
         x = dispatch_output.hidden_states.contiguous()
@@ -595,14 +721,22 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
                 tensor_model_parallel_all_reduce(output.clone())
             if self.tp_rank == 0:
                 kt_mc_join.combine_add(queue, jid, output.data_ptr(), num_tokens, self._gi_max_polls)
-            output = tensor_model_parallel_all_reduce(output)
+            if not self._tp_join_skip_ar:  # the test switch skips it to time it (wrong outputs)
+                output = tensor_model_parallel_all_reduce(output)
         elif self._tp_join_early_ar:
             # The GPUs reduce their partials while the CPU experts run; each then adds the CPU
             # output that rank 0's proxy wrote into its own memory.
             from sglang.srt.distributed import tensor_model_parallel_all_reduce
 
-            output = tensor_model_parallel_all_reduce(output)
-            kt_mc_join.early_add(queue, jid, output.data_ptr(), num_tokens, self._gi_max_polls)
+            if 0 < self._tp_join_early_max < num_tokens:
+                # Larger batches: today's order; rank 0 adds the CPU output from host memory, as today's add does.
+                if self.tp_rank == 0:
+                    host_add = getattr(kt_mc_join, "early_host_add", kt_mc_join.early_add)  # builds before v19
+                    host_add(queue, jid, output.data_ptr(), num_tokens, self._gi_max_polls)
+                output = tensor_model_parallel_all_reduce(output)
+            else:
+                output = tensor_model_parallel_all_reduce(output)
+                kt_mc_join.early_add(queue, jid, output.data_ptr(), num_tokens, self._gi_max_polls)
         else:
             kt_mc_join.publish_partial(queue, jid, layer_idx, output.data_ptr(), num_tokens)
             kt_mc_join.wait_result(queue, jid, output.data_ptr(), num_tokens, self._gi_max_polls)
@@ -612,6 +746,10 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
     def _forward_hybrid(
         self, layer: torch.nn.Module, dispatch_output: "StandardDispatchOutput"
     ) -> torch.Tensor:
+        if self._replay_routing:  # test only
+            dispatch_output = _replay_routing(self.kt_config.layer_idx, dispatch_output)
+        elif self._record_routing and self.tp_rank == 0:  # test only, eager
+            _record_routing(self.kt_config.layer_idx, dispatch_output.topk_output.topk_ids)
         if self._use_tp_join(dispatch_output):
             return self._forward_tp_join(layer, dispatch_output)
         if self._use_gpu_initiated(dispatch_output):

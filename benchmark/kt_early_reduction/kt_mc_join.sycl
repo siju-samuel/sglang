@@ -1,4 +1,4 @@
-// Multi-card hybrid MoE join for Intel XPU (research prototype).
+// Multi-card hybrid MoE join for Intel XPU (PoC, private).
 //
 // Tensor-parallel ranks (one process and one card each) plus CPU experts. Two ways to finish a MoE layer:
 //
@@ -8,11 +8,8 @@
 //   kFused (this PoC): every rank publishes its GPU partial to host memory (KP). The CPU proxy of rank 0, which
 //          already runs the CPU experts, sums all partials and its own output, and every rank's proxy writes the
 //          sum and then its "done" word into its own card's memory through the mapped BAR (or into host USM for
-//          the GPU to read, push=false). Each GPU waits on a word in its local memory (KW) and copies the
+//          the GPU to read, KT_MC "pull"). Each GPU waits on a word in its local memory (KW) and copies the
 //          result (KC). No GPU collective, no GPU-to-GPU traffic, no peer polling.
-//   early_ar (kFused, direct): early reduction. The GPUs all-reduce their partials while the CPU experts run; rank 0's
-//          proxy writes only the CPU output and then a done word into every card's memory through the mapped BAR,
-//          and each GPU waits for the word and adds the CPU output from its own memory (early_add).
 //
 // The proxies of different ranks meet in a POSIX shared-memory segment: rank r's proxy copies rank r's partial into
 // its slot and raises its sequence word; rank 0's proxy writes the sum and raises "yseq". Each proxy runs on the
@@ -81,7 +78,7 @@ using Handler = void (*)(void*, int*, int, const int64_t*, const float*, const v
 enum JoinMode : int { kGi = 0, kFused = 1 };
 enum Work : int { kServe = 0, kEmpty = 1, kDummy = 2 };
 
-// Test pattern: k/64 with |k| <= 128, exact in bf16; differs between sequence numbers, layers and ranks.
+// Test pattern: k/64 with -16 <= k <= 15, exact in bf16; differs between sequence numbers, layers and ranks.
 inline float pattern(uint32_t tag, uint32_t layer, uint32_t s, uint32_t i) {
   uint32_t h = (i * 2654435761u) ^ (s * 40503u + 0x9E37u) ^ (layer * 9973u) ^ (tag * 7919u + 17u);
   h ^= h >> 13;
@@ -136,7 +133,7 @@ struct Join {
   uint32_t* pseq = nullptr;    // partial sequence published by the GPU
   int32_t* preq = nullptr;     // [0] layer, [1] tokens of the partial
   uint16_t* partial = nullptr; // GPU partial, GPU -> CPU
-  uint16_t* res_host = nullptr;  // result in host USM (push=false)
+  uint16_t* res_host = nullptr;  // result in host USM (pull)
   uint32_t* stat = nullptr;      // [0] last polls, [1] total polls, [2] timeouts
   // Device memory mapped into the host: [0, 4 KiB) done word, [4 KiB, ...) result.
   uint8_t* map = nullptr;
@@ -199,6 +196,9 @@ struct Join {
   };
   std::vector<std::thread> writers;
   int n_writers = 0;
+  // early_ar: above this many tokens (0: never) the GPUs add the CPU output in today's order (rank 0 before the
+  // all-reduce), so the proxy writes only rank 0's card (set_early_max_tokens).
+  std::atomic<int> early_max_tokens{0};
   alignas(64) std::atomic<uint32_t> wr_seq{0};
   std::atomic<int> wr_qlen{0};
   std::atomic<uint64_t> wr_t0{0};
@@ -756,15 +756,20 @@ void proxy_rank0(Join* m) {
           m->served.fetch_add(1, std::memory_order_relaxed);
           continue;
         }
-        if (m->cpu_experts)
-          for (int r = 0; r < m->world; r += nth) deliver_early_data(m, r, elems, s);
+        // above early_max_tokens today's order: only rank 0's done word, and rank 0's GPU reads the CPU output from host
+        // memory (early_host_add) as today's add does, so the fallback costs what today's path costs
+        const int emax = m->early_max_tokens.load(std::memory_order_relaxed);
+        const bool fallback = emax > 0 && qlen > emax;
+        const int nw = fallback ? 1 : m->world;
+        if (m->cpu_experts && !fallback)
+          for (int r = 0; r < nw; r += nth) deliver_early_data(m, r, elems, s);
         _mm_sfence();
         const uint64_t t2 = now_ns();
         m->st_reduce.add(t2 - t1);  // here: CPU output push
         if (!m->early_ar) (void)wait_inner(m, &m->presum_seq, s);
         const uint64_t t3 = now_ns();
         m->st_wait_partials.add(t3 - t2);
-        for (int r = 0; r < m->world; r += nth) deliver_early_word(m, r, s);
+        for (int r = 0; r < nw; r += nth) deliver_early_word(m, r, s);
         _mm_sfence();
         if (!m->helpers.empty()) m->keepwarm.store(1, std::memory_order_relaxed);
         const uint64_t t4 = now_ns();
@@ -1144,6 +1149,7 @@ int create(intptr_t queue_ptr, int max_tokens, int hidden, int topk, int rank, i
 }
 
 // Rank 0, direct mode, after every rank created its join: map every other rank's device region into this process.
+// Returns the GPU address of the imported segment on this rank (0 when not direct) for diagnostics.
 void connect(int id) {
   Join& m = join(id);
   if (!m.direct || m.rank != 0) return;
@@ -1383,6 +1389,9 @@ void wait_result(intptr_t queue_ptr, int id, uintptr_t y_out, int n_tokens, int6
 // Early all-reduce (every rank): y already holds the all-reduced GPU partials; wait for this rank's done word, then
 // y += the CPU output that rank 0's proxy wrote into this rank's device memory. Counter 3 must be bumped once per layer.
 class McEarlyAdd;
+class McEarlyAddVec;
+class McEarlyHostAdd;
+class McEarlyHostAddVec;
 void early_add(intptr_t queue_ptr, int id, uintptr_t y_dev, int n_tokens, int64_t max_polls) {
   auto* q = reinterpret_cast<sycl::queue*>(queue_ptr);
   Join& m = join(id);
@@ -1394,10 +1403,65 @@ void early_add(intptr_t queue_ptr, int id, uintptr_t y_dev, int n_tokens, int64_
   const uint8_t* cbase = m.devmem + kPage + 2 * m.slot_bytes;
   const size_t sb = m.slot_bytes;
   const uint32_t* dev = m.dev;
+  if (g_vec_add && nx % 8 == 0) {  // KT_MC_VEC_COPY=1: 16-byte loads and stores, as in today's add
+    auto* vy = reinterpret_cast<sycl::uint4*>(dy);
+    q->parallel_for<McEarlyAddVec>(sycl::range<1>(nx / 8), [=](sycl::id<1> idx) {
+      const size_t i = idx[0];
+      const auto* vo = reinterpret_cast<const sycl::uint4*>(cbase + (dev[3] & 1u) * sb);
+      const sycl::uint4 a = vy[i], b = vo[i];
+      sycl::uint4 o;
+      for (int k = 0; k < 4; ++k) {
+        const uint32_t wa = a[k], wb = b[k];
+        const uint32_t lo = f32_to_bf16(bf16_to_f32(static_cast<uint16_t>(wa & 0xffffu)) +
+                                        bf16_to_f32(static_cast<uint16_t>(wb & 0xffffu)));
+        const uint32_t hi = f32_to_bf16(bf16_to_f32(static_cast<uint16_t>(wa >> 16)) +
+                                        bf16_to_f32(static_cast<uint16_t>(wb >> 16)));
+        o[k] = lo | (hi << 16);
+      }
+      vy[i] = o;
+    });
+    return;
+  }
   q->parallel_for<McEarlyAdd>(sycl::range<1>(nx), [=](sycl::id<1> idx) {
     const size_t i = idx[0];
     const auto* co = reinterpret_cast<const uint16_t*>(cbase + (dev[3] & 1u) * sb);
     dy[i] = f32_to_bf16(bf16_to_f32(dy[i]) + bf16_to_f32(co[i]));
+  });
+}
+
+// Early all-reduce join above early_max_tokens (rank 0 only, before the all-reduce): wait for rank 0's done word, then
+// y += the CPU output read from host memory, exactly as today's add (combine_add) does. Counter 3, as early_add.
+void early_host_add(intptr_t queue_ptr, int id, uintptr_t y_dev, int n_tokens, int64_t max_polls) {
+  auto* q = reinterpret_cast<sycl::queue*>(queue_ptr);
+  Join& m = join(id);
+  if (!m.early_ar || m.rank != 0) throw std::runtime_error("kt-mc-join: early_host_add is for rank 0 of an early join");
+  if (n_tokens <= 0 || n_tokens > m.max_tokens) throw std::runtime_error("kt-mc-join: token count out of range");
+  enqueue_wait(q, m, 3, max_polls);
+  const size_t nx = static_cast<size_t>(n_tokens) * m.hidden;
+  auto* dy = reinterpret_cast<uint16_t*>(y_dev);
+  const uint16_t* hout = m.out;
+  if (g_vec_add && nx % 8 == 0) {
+    auto* vy = reinterpret_cast<sycl::uint4*>(dy);
+    const auto* vo = reinterpret_cast<const sycl::uint4*>(hout);
+    q->parallel_for<McEarlyHostAddVec>(sycl::range<1>(nx / 8), [=](sycl::id<1> idx) {
+      const size_t i = idx[0];
+      const sycl::uint4 a = vy[i], b = vo[i];
+      sycl::uint4 o;
+      for (int k = 0; k < 4; ++k) {
+        const uint32_t wa = a[k], wb = b[k];
+        const uint32_t lo = f32_to_bf16(bf16_to_f32(static_cast<uint16_t>(wa & 0xffffu)) +
+                                        bf16_to_f32(static_cast<uint16_t>(wb & 0xffffu)));
+        const uint32_t hi = f32_to_bf16(bf16_to_f32(static_cast<uint16_t>(wa >> 16)) +
+                                        bf16_to_f32(static_cast<uint16_t>(wb >> 16)));
+        o[k] = lo | (hi << 16);
+      }
+      vy[i] = o;
+    });
+    return;
+  }
+  q->parallel_for<McEarlyHostAdd>(sycl::range<1>(nx), [=](sycl::id<1> idx) {
+    const size_t i = idx[0];
+    dy[i] = f32_to_bf16(bf16_to_f32(dy[i]) + bf16_to_f32(hout[i]));
   });
 }
 
@@ -1456,6 +1520,13 @@ void verify(intptr_t queue_ptr, int id, uintptr_t y_dev, int n_tokens, int layer
 
 // Bump a device counter (for runs without a join kernel that advances it, e.g. plain all-reduce).
 class McBump;
+void set_early_max_tokens(int id, int n) {
+  Join& m = join(id);
+  if (!m.early_ar) throw std::runtime_error("kt-mc-join: set_early_max_tokens needs an early-all-reduce join");
+  if (m.n_writers > 0 && n > 0) throw std::runtime_error("kt-mc-join: set_early_max_tokens is for the serial proxy");
+  m.early_max_tokens.store(n, std::memory_order_relaxed);
+}
+
 void bump(intptr_t queue_ptr, int id, int counter) {
   auto* q = reinterpret_cast<sycl::queue*>(queue_ptr);
   uint32_t* dev = join(id).dev;
@@ -1593,6 +1664,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("rank"), py::arg("world"), py::arg("mode"), py::arg("cpu_experts"), py::arg("shm_name"),
         py::arg("shm_create"), py::arg("push"), py::arg("proxy_cpu"), py::arg("direct"), py::arg("early_ar") = false);
   m.def("early_add", &early_add);
+  m.def("early_host_add", &early_host_add);
   m.def("connect", &connect);
   m.def("register_layer", &register_layer);
   m.def("set_work", &set_work, "0 serve (registered CPU experts), 1 zeros, 2 test pattern + spin dummy_ns");
@@ -1603,6 +1675,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("gen_partial", &gen_partial);
   m.def("verify", &verify);
   m.def("bump", &bump);
+  m.def("set_early_max_tokens", &set_early_max_tokens);
   m.def("stats", &stats);
   m.def("bench_reduce", &bench_reduce);
   m.def("reset_stats", &reset_stats);

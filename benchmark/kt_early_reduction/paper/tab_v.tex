@@ -1,0 +1,20 @@
+\begin{table*}[t]\centering\footnotesize\setlength{\tabcolsep}{3pt}
+\caption{Serving and accuracy (session V, Xeon 8592+ host, four GPUs, 24 GPU experts): 48 requests of 1024
+to 2048 random input tokens and 128 output tokens at 0.5 and 2 requests per second, then GSM8K (200 problems,
+16 concurrent). Medians over 3 rounds (TTFT, time to first token; TPOT, time per output
+token after the first; ITL, inter-token latency, median and 99th percentile; ms), GSM8K score (\%, mean) and its output tokens per second;
+in parentheses, the median of the paired per-round differences from today's order (\%, + = better), which can
+differ in sign from the difference of the medians.}
+\label{tab:v}
+\begin{tabular}{@{}lrrrr@{\hspace{6pt}}rrrr@{\hspace{6pt}}rr@{}}
+\toprule
+& \multicolumn{4}{c}{0.5 requests/s} & \multicolumn{4}{c}{2 requests/s} & \multicolumn{2}{c}{GSM8K}\\
+\cmidrule(lr){2-5}\cmidrule(lr){6-9}\cmidrule(l){10-11}
+& TTFT & TPOT & ITL & p99 ITL & TTFT & TPOT & ITL & p99 ITL & score & tok/s\\
+\midrule
+today's order & 616 & 26.6 & 18.5 & 240 & 203 & 49.4 & 41.4 & 162 & 94.8 & 234\\
+early reduction & 594 ($-$0.8) & 25.4 (3.4) & 17.5 (5.3) & 243 ($-$3.8) & 222 ($-$9.7) & 49.9 ($-$1.0) & 40.3 (2.7) & 169 ($-$4.1) & 95.8 & 233 ($-$0.2)\\
+adaptive switch & 604 ($-$0.5) & 25.8 (2.9) & 17.6 (5.3) & 259 (2.2) & 200 ($-$6.0) & 49.9 ($-$0.9) & 41.0 (0.9) & 162 (0.2) & 95.2 & 232 ($-$0.6)\\
+\bottomrule
+\end{tabular}
+\end{table*}

@@ -1,0 +1,20 @@
+\begin{table}[t]\centering\small\setlength{\tabcolsep}{2.8pt}
+\caption{The model's terms and early reduction's saving over today's order, both with oneCCL, recorded graphs,
+\us{} per layer, one session (mean of two mirrored repetitions). Hand-off: hand-off only minus the floor,
+(a) without GPU work, less the stand-in's CPU step, and (b) with the GPU branch longer; $t_a$: oneCCL alone
+minus the floor; $t_o$: the proxy's work after the CPU step; $t_d$: today's order minus the same path with $c$
+read from device memory, GPU branch longer. CPU longer: $t_c=100$\us, predicted $t_a+t_d-t_o$. GPU longer:
+8192-column GPU work, $t_c\in\{0,25\}$\us, predicted $t_d$.}
+\label{tab:model}
+\begin{tabular}{@{}rrrrrrrrrr@{}}
+\toprule
+ & \multicolumn{2}{c}{hand-off} & & & & \multicolumn{2}{c}{CPU longer} & \multicolumn{2}{c}{GPU longer}\\
+\cmidrule(lr){2-3}\cmidrule(lr){7-8}\cmidrule(l){9-10}
+tokens & (a) & (b) & $t_a$ & $t_o$ & $t_d$ & pred. & meas. & pred. & meas.\\
+\midrule
+1 & 7.4 & 7.6 & 8.1 & 1.7 & 0.5 & 6.9 & 7.5 & 0.5 & 0.4\\
+4 & 14.3 & 15.3 & 9.7 & 4.2 & 1.7 & 7.2 & 7.5 & 1.7 & 1.6\\
+16 & 43.3 & 44.0 & 11.1 & 9.1 & 4.9 & 6.9 & 8.3 & 4.9 & 5.0\\
+\bottomrule
+\end{tabular}
+\end{table}

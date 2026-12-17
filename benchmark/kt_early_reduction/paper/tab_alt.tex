@@ -1,0 +1,30 @@
+\begin{table}[t]\centering\footnotesize\setlength{\tabcolsep}{2.4pt}
+\caption{The two simpler deliveries (session Y, first host, recorded graphs, oneCCL, a stand-in attention
+all-reduce per layer, mean of two mirrored repetitions): CPU step longer ($t_c=100$\us, no GPU work), \us{}
+per layer. Today: today's order; the other columns are savings against it. Early: early reduction, proxy
+alone; helpers: with claimed delivery and one sleeping helper per other GPU. Broadcast: early all-reduce, then rank~0
+reads $c$ from host memory and a second all-reduce broadcasts it. Pull: every GPU reads $c$ from its own
+process's host memory after the early all-reduce, each with its own stand-in CPU step, a lower bound. Copy:
+getting $c$ from the CPU-expert process into the other processes' memory on the CPU (one copier per other GPU,
+release to the last copier's word, median). Pull + copy: the pull bound less the copy.}
+\label{tab:alt}
+\begin{tabular}{@{}rrrrrrrrr@{}}
+\toprule
+& & & \multicolumn{2}{c}{early} & & & &\\
+\cmidrule(lr){4-5}
+GPUs & tok. & today & proxy & helpers & bcast & pull & copy & pull+copy\\
+\midrule
+2 & 1 & 125.3 & 7.8 & 7.9 & $-$0.3 & 9.2 & 3.0 & 6.1\\
+2 & 4 & 128.5 & 6.8 & 7.1 & $-$1.7 & 9.1 & 7.1 & 2.0\\
+2 & 16 & 139.2 & 3.6 & 4.9 & 0.2 & 12.1 & 28.5 & $-$16.4\\
+\addlinespace
+4 & 1 & 133.9 & 10.9 & 10.2 & $-$1.4 & 13.1 & 3.8 & 9.2\\
+4 & 4 & 141.2 & 10.1 & 12.2 & $-$1.8 & 15.6 & 7.5 & 8.1\\
+4 & 16 & 149.3 & $-$5.3 & 15.1 & 1.1 & 17.9 & 30.6 & $-$12.7\\
+\addlinespace
+6 & 1 & 143.6 & 15.3 & 14.8 & 0.0 & 17.9 & 3.7 & 14.3\\
+6 & 4 & 152.8 & 12.5 & 18.5 & $-$1.8 & 20.8 & 7.5 & 13.3\\
+6 & 16 & 157.7 & $-$15.1 & 17.9 & $-$1.2 & 20.5 & 23.7 & $-$3.2\\
+\bottomrule
+\end{tabular}
+\end{table}

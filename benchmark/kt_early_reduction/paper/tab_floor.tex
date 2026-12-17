@@ -1,0 +1,16 @@
+\begin{table}[t]\centering\small\setlength{\tabcolsep}{4pt}
+\caption{The all-reduce alone: 48 layers with no CPU step and no stand-in GPU work, \us{} per layer (median of
+100 graph replays or 25 eager runs, mean of two repetitions). Floor: no hand-off and no communication.}
+\label{tab:floor}
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+ & \multicolumn{3}{c}{graph} & \multicolumn{3}{c}{eager}\\
+\cmidrule(lr){2-4}\cmidrule(l){5-7}
+tokens & 1 & 4 & 16 & 1 & 4 & 16\\
+\midrule
+floor & 1.9 & 1.9 & 2.1 & 15.0 & 13.3 & 13.3\\
+oneCCL & 10.2 & 11.5 & 13.2 & 36.6 & 36.3 & 33.4\\
+symm. & 9.9 & 9.9 & 13.2 & 62.3 & 61.3 & 57.8\\
+\bottomrule
+\end{tabular}
+\end{table}

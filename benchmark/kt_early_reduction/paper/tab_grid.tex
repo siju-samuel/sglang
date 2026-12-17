@@ -1,0 +1,37 @@
+\begin{table*}[t]\centering\small\setlength{\tabcolsep}{4.5pt}
+\caption{Recorded graphs, 48 layers, \us{} per layer (mean of two mirrored repetitions of the median of 100
+replays, all modes in one session). $t_c$: CPU step, never shorter than the stand-in's write of its output (\StandOne, \StandFour{} and \StandSixteen\us{} for 1, 4 and 16 tokens); GPU work: stand-in matrix product ($n=8192$) or none.
+Best AR: the faster of hand-off + oneCCL and hand-off + symm. Early: the faster of the two early reductions.
+Bold, early: its CPU branch is the longer one ($t_c+t_o\ge t_g+t_a$); host: host reduction, bold: the CPU branch also hides the
+host's sum ($t_c+t_o\ge t_g+\max(t_a,t_r)$); terms of Section~\ref{sec:model} from this session, $t_o$ from each
+configuration's early run, $t_d$ from Table~\ref{tab:model}.}
+\label{tab:grid}
+\begin{tabular}{@{}rrlrrrrrrrrr@{}}
+\toprule
+ & & & & & \multicolumn{2}{c}{today's order} & \multicolumn{2}{c}{early} & & \multicolumn{2}{c}{vs best AR}\\
+\cmidrule(lr){6-7}\cmidrule(lr){8-9}\cmidrule(l){11-12}
+tokens & $t_c$ & GPU work & floor & hand-off only & oneCCL & symm & oneCCL & symm & host & early & host\\
+\midrule
+1 & 0 & none & 1.9 & 11.0 & 19.2 & 18.6 & 16.9 & 15.9 & 18.9 & $-$15\% & $+$1\%\\
+1 & 0 & yes & 80.7 & 88.4 & 98.4 & 96.9 & 97.9 & 96.6 & 98.7 & $-$0.4\% & $+$2\%\\
+1 & 25 & none & 1.9 & 34.5 & 42.7 & 41.9 & 35.6 & 35.5 & 35.4 & \textbf{$-$15\%} & \textbf{$-$15\%}\\
+1 & 25 & yes & 80.8 & 88.3 & 98.4 & 96.9 & 98.0 & 96.5 & 98.8 & $-$0.4\% & $+$2\%\\
+1 & 100 & none & 1.9 & 109.5 & 117.8 & 117.0 & 110.6 & 110.5 & 110.4 & \textbf{$-$6\%} & \textbf{$-$6\%}\\
+1 & 100 & yes & 80.6 & 109.6 & 118.7 & 118.3 & 110.8 & 110.7 & 111.4 & \textbf{$-$6\%} & \textbf{$-$6\%}\\
+\addlinespace
+4 & 0 & none & 1.9 & 22.1 & 31.4 & 30.4 & 24.3 & 23.3 & 33.6 & $-$23\% & $+$11\%\\
+4 & 0 & yes & 81.3 & 96.5 & 107.6 & 106.2 & 106.2 & 104.8 & 119.8 & $-$1\% & $+$13\%\\
+4 & 25 & none & 1.9 & 41.3 & 50.5 & 49.9 & 42.2 & 43.3 & 41.7 & \textbf{$-$15\%} & \textbf{$-$16\%}\\
+4 & 25 & yes & 81.4 & 96.5 & 107.6 & 105.8 & 105.9 & 104.7 & 120.1 & $-$1\% & $+$13\%\\
+4 & 100 & none & 1.9 & 117.2 & 126.4 & 125.6 & 119.4 & 119.4 & 119.2 & \textbf{$-$5\%} & \textbf{$-$5\%}\\
+4 & 100 & yes & 81.1 & 117.3 & 127.6 & 126.6 & 119.7 & 119.6 & 120.4 & \textbf{$-$6\%} & $-$5\%\\
+\addlinespace
+16 & 0 & none & 2.1 & 68.5 & 79.5 & 79.6 & 71.7 & 71.5 & 105.4 & \textbf{$-$10\%} & $+$33\%\\
+16 & 0 & yes & 87.1 & 131.0 & 145.2 & 144.2 & 140.4 & 140.6 & 192.9 & $-$3\% & $+$34\%\\
+16 & 25 & none & 2.0 & 70.6 & 81.5 & 81.8 & 73.9 & 73.6 & 105.5 & \textbf{$-$10\%} & $+$29\%\\
+16 & 25 & yes & 87.1 & 131.0 & 145.2 & 144.1 & 140.1 & 140.6 & 192.9 & $-$3\% & $+$34\%\\
+16 & 100 & none & 2.0 & 145.5 & 156.5 & 158.1 & 148.9 & 148.8 & 148.6 & \textbf{$-$5\%} & \textbf{$-$5\%}\\
+16 & 100 & yes & 87.1 & 145.6 & 157.8 & 159.2 & 149.1 & 149.3 & 192.8 & \textbf{$-$6\%} & $+$22\%\\
+\bottomrule
+\end{tabular}
+\end{table*}

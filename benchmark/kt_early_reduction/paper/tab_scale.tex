@@ -1,0 +1,26 @@
+\begin{table}[t]\centering\scriptsize\setlength{\tabcolsep}{1.5pt}
+\caption{Scaling to more GPUs (recorded graphs, oneCCL, one session per GPU count, \us{} per layer): the
+model's terms; early reduction's saving over today's order with a 100\us{} CPU step, where the CPU branch
+is the longer one, and with no CPU step (range over the GPU work); and the host reduction's largest loss
+against today's order in the session. These sessions ran without the stand-in attention all-reduce; all times
+are rank 0's layer times.}
+\label{tab:scale}
+\begin{tabular}{@{}rrrrrrccr@{}}
+\toprule
+&&&&&& \multicolumn{2}{c}{early saves} & host\\ \cmidrule(lr){7-8}
+GPUs & $T$ & $t_a$ & $t_d$ & $t_o$ & $t_r$ & CPU 100 & CPU 0 & loses\\
+\midrule
+2 & 1 & 8.2 & 0.5 & 1.7 & 11 & 7.4--7.9 & 0.3--2.2 & 0\\
+ & 4 & 9.6 & 1.8 & 4.2 & 25 & 7.2--8.1 & 1.5--7.1 & +12\\
+ & 16 & 11.1 & 4.7 & 9.1 & 66 & 7.8--8.8 & 5.2--7.7 & +48\\
+\addlinespace
+4 & 1 & 12.6 & 0.5 & 2.5 & 14 & 10.5--11.8 & 0.5--2.1 & 0\\
+ & 4 & 15.2 & 2.3 & 7.4 & 38 & 9.5--10.9 & 1.6--7.3 & +18\\
+ & 16 & 16.1 & 5.2 & 17.5 & 90 & 4.3--5.9 & 3.9--5.2 & +66\\
+\addlinespace
+6 & 1 & 17.6 & 0.4 & 3.4 & 18 & 13.6--15.1 & 0.1--2.3 & $-$1\\
+ & 4 & 21.7 & 1.4 & 10.6 & 48 & 11.9--13.4 & 1.1--7.4 & +24\\
+ & 16 & 21.4 & 5.0 & 25.8 & 117 & 1.9--2.4 & 1.7--5.2 & +88\\
+\bottomrule
+\end{tabular}
+\end{table}

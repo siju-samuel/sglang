@@ -1,0 +1,16 @@
+\begin{table}[t]\centering\footnotesize\setlength{\tabcolsep}{3pt}
+\caption{SGLang's default host-orchestrated hand-off (breakable graphs) against today's order through the join (full graphs), Qwen3-30B-A3B with 24 GPU experts on the first host, one launch per arm (session H): ms per token at batch size 1 and per decode step with 2 to 16 requests, and the default path's time over today's.}
+\label{tab:h}
+\begin{tabular}{@{}llrrrrr@{}}
+\toprule
+GPUs & & 1 & 2 & 4 & 8 & 16\\
+\midrule
+2 & default, ms & 34.2 & 22.7 & 30.0 & 42.7 & 52.5\\
+ & today, ms & 14.4 & 20.3 & 28.5 & 41.5 & 51.1\\
+ & ratio & 2.37 & 1.12 & 1.05 & 1.03 & 1.03\\
+4 & default, ms & 30.1 & 23.8 & 28.9 & 41.5 & 53.4\\
+ & today, ms & 13.1 & 18.7 & 27.3 & 40.0 & 51.4\\
+ & ratio & 2.30 & 1.27 & 1.06 & 1.04 & 1.04\\
+\bottomrule
+\end{tabular}
+\end{table}

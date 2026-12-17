@@ -1143,6 +1143,19 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 batch.reqs
             )
 
+        if (
+            envs.SGLANG_TEST_KT_REPLAY_ROUTING_BY_REQUEST.get()
+            and ret.forward_mode.is_extend()
+        ):
+            # Test only: the kt routing replay's per-request offsets (kt_ep_wrapper).
+            from sglang.srt.layers.moe.kt_ep_wrapper import set_replay_request_offsets
+
+            set_replay_request_offsets(
+                [req.kv.req_pool_idx for req in batch.reqs],
+                [req.origin_input_ids for req in batch.reqs],
+                device,
+            )
+
         if batch.extend_input_logprob_token_ids is not None:
             ret.extend_input_logprob_token_ids_gpu = (
                 batch.extend_input_logprob_token_ids.to(device, non_blocking=True)

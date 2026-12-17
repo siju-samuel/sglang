@@ -1,0 +1,21 @@
+\begin{table}[t]\centering\footnotesize\setlength{\tabcolsep}{3pt}
+\caption{Platforms (measured 14 to 17 December 2026). The second host ran the end-to-end sessions X, V, X8, Q and R, the
+diagnostics and the accuracy runs on four GPUs other than session D's (Section~\ref{sec:e2e}), the first everything else. The software row
+is the same on both hosts: the two hosts' Python environments have different names but the same package versions,
+and the same oneCCL is preloaded; OS and driver differ.}
+\label{tab:setup}
+\begin{tabular}{@{}l>{\raggedright\arraybackslash}p{0.37\columnwidth}>{\raggedright\arraybackslash}p{0.37\columnwidth}@{}}
+\toprule
+& first host & second host\\
+\midrule
+CPU & 2$\times$ Xeon 6980P, 128 cores each, SMT on, 2 NUMA nodes, powersave governor & 2$\times$ Xeon 8592+, 64 cores each, SMT on, 4 NUMA nodes, schedutil governor\\
+Memory & 512\,GB, 16$\times$32\,GB DDR5-6400 & 1\,TB, 16$\times$64\,GB DDR5-5600\\
+GPUs & 8$\times$ Arc Pro B60 (24\,GB), PCIe~5.0 x8; up to 6 used & 8$\times$ Arc Pro B60 (24\,GB), PCIe~5.0 x8; 4 used\\
+OS, driver & Linux 6.17, compute runtime 26.27.39122, Level Zero loader 1.28 & Linux 6.14, compute runtime 26.18.38308, Level Zero loader 1.34\\
+\midrule
+Software & \multicolumn{2}{>{\raggedright\arraybackslash}p{0.76\columnwidth}@{}}{PyTorch 2.14 (XPU), oneCCL 2022.1.2, oneAPI DPC++ 2026.1.1, SGLang main (commit 0fde035, 25 November 2026) with our changes, kt-kernel 0.7.2 (AMX BF16, and its FP8 method for sessions Q and R; ktransformers pull request 2251, commit 4fc5ba5) with a finer decode task split}\\
+Model & \multicolumn{2}{>{\raggedright\arraybackslash}p{0.76\columnwidth}@{}}{Qwen3-30B-A3B, BF16; 24 of 128 experts per layer on the GPUs (96 in some end-to-end configurations). Sessions Q and R: Qwen3-235B-A22B-Instruct-2507, FP8 (128$\times$128 blocks), 24 and 40 of 128 on four GPUs}\\
+Placement & \multicolumn{2}{>{\raggedright\arraybackslash}p{0.76\columnwidth}@{}}{two GPUs one per socket, four two per socket, six two on socket 0 and four on socket 1; rank 0 on socket 0}\\
+\bottomrule
+\end{tabular}
+\end{table}

@@ -1,0 +1,31 @@
+\begin{table}[t]\centering\footnotesize\setlength{\tabcolsep}{1.8pt}
+\caption{Qwen3-30B-A3B, batch size 1: ms per output token (mean of a math and a general prompt, 128 tokens
+each), median and range over $n$ interleaved launches; CPU: the CPU expert step per MoE layer (\textmu s); rest: the
+token time minus 48 CPU steps (ms), median and range over the launches with proxy statistics (all in sessions B and C;
+in session A, 4 of the 8 for the hand-off configurations). In sessions A and B all but the first row use two GPUs.
+The text's percentages and per-layer differences come from the unrounded medians.}
+\label{tab:e2e}
+\begin{tabular}{@{}lrrr@{\hspace{4pt}}rr@{}}
+\toprule
+configuration & $n$ & ms/token & range & CPU & rest\\
+\midrule
+\multicolumn{6}{@{}l}{\emph{session B}}\\
+today's order & 4 & 14.53 & 14.36--14.63 & 175 & 6.12 (6.10--6.15)\\
+host reduction & 4 & 14.31 & 14.24--14.38 & 179 & 5.70 (5.68--5.75)\\
+early reduction & 4 & 14.21 & 14.05--15.20 & 177 & 5.71 (5.69--5.90)\\
+\midrule
+\multicolumn{6}{@{}l}{\emph{session A}}\\
+1 GPU, hand-off & 8 & 16.97 & 16.92--19.70 & 178 & 8.43 (8.40--8.47)\\
+today's order & 8 & 14.82 & 14.39--16.61 & 177 & 6.12 (6.07--6.19)\\
+host reduction & 8 & 14.19 & 13.93--14.33 & 178 & 5.68 (5.47--5.73)\\
+\midrule
+\multicolumn{6}{@{}l}{\emph{session C, two GPUs}}\\
+today's order & 3 & 14.61 & 14.56--14.74 & 176 & 6.14 (6.13--6.16)\\
+early reduction & 3 & 14.20 & 14.03--14.33 & 177 & 5.68 (5.66--5.71)\\
+\multicolumn{6}{@{}l}{\emph{session C, four GPUs}}\\
+today's order & 3 & 13.52 & 13.48--13.60 & 178 & 5.05 (4.96--5.09)\\
+host reduction & 3 & 12.57 & 12.45--12.61 & 168 & 4.39 (4.39--4.48)\\
+early reduction & 3 & 12.73 & 12.62--12.95 & 173 & 4.43 (4.39--4.47)\\
+\bottomrule
+\end{tabular}
+\end{table}

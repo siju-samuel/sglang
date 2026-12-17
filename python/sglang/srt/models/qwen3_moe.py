@@ -1054,6 +1054,10 @@ class Qwen3MoeForCausalLM(nn.Module):
         )
         self.logits_processor = LogitsProcessor(config)
         self.capture_aux_hidden_states = False
+        # Test only: KT routing replay reads each forward's positions.
+        from sglang.srt.environ import envs
+
+        self._kt_replay_routing = envs.SGLANG_TEST_KT_REPLAY_ROUTING.get() is not None
         # IPC loading bypasses load_weights(), so initialize the EPLB descriptor here.
         self.routed_experts_weights_of_layer = LazyValue(
             lambda: {
@@ -1083,6 +1087,10 @@ class Qwen3MoeForCausalLM(nn.Module):
         input_embeds: torch.Tensor = None,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> torch.Tensor:
+        if self._kt_replay_routing:
+            from sglang.srt.layers.moe.kt_ep_wrapper import set_replay_positions
+
+            set_replay_positions(positions, forward_batch)
 
         hidden_states = self.model(
             input_ids,

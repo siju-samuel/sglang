@@ -1090,12 +1090,32 @@ class Envs:
     # With SGLANG_KT_ENABLE_TP_JOIN: the GPUs all-reduce their partials while the CPU experts
     # run, and the host writes only the CPU output into each card (no host reduction).
     SGLANG_KT_USE_EARLY_ALL_REDUCE = EnvBool(False)
+    # With SGLANG_KT_USE_EARLY_ALL_REDUCE: batches above this many tokens add the CPU output in
+    # today's order (rank 0 before the all-reduce, the host writes only rank 0's card); 0: never.
+    # The default, 8, is the threshold the end-to-end measurements support on both hosts.
+    SGLANG_KT_EARLY_ALL_REDUCE_MAX_TOKENS = EnvInt(8)
     # With SGLANG_KT_ENABLE_TP_JOIN (measurement control): today's order, rank 0's hand-off
     # through the join's proxy, then the GPU all-reduce of the summed partials.
     SGLANG_KT_USE_TP_JOIN_HANDOFF = EnvBool(False)
     # Test only, with SGLANG_KT_USE_TP_JOIN_HANDOFF: also all-reduce a copy of the GPU partial
     # while the CPU experts run and discard it, to time what a concurrent all-reduce costs them.
     SGLANG_TEST_KT_CONCURRENT_ALL_REDUCE = EnvBool(False)
+    # Test only, with SGLANG_KT_USE_TP_JOIN_HANDOFF: skip the MoE all-reduce (wrong outputs), to time
+    # what the all-reduce costs on the critical path end to end.
+    SGLANG_TEST_KT_SKIP_MOE_ALL_REDUCE = EnvBool(False)
+    # Test only: replace the router's expert choices with those recorded in this file (a
+    # [layers, rows, top-k] int32 tensor written by SGLANG_TEST_KT_RECORD_ROUTING), row
+    # (position + 977 * token index) mod rows, so that every arm of a measurement does the same
+    # expert work whatever its outputs. The outputs are no longer the model's.
+    SGLANG_TEST_KT_REPLAY_ROUTING = EnvStr(None)
+    # Test only, with SGLANG_TEST_KT_REPLAY_ROUTING: take row (position + a hash of the request's
+    # prompt) mod rows instead, so that a token's experts do not depend on the order of the
+    # requests in the batch, and every arm does the same expert work at every batch size.
+    SGLANG_TEST_KT_REPLAY_ROUTING_BY_REQUEST = EnvBool(False)
+    # Test only (eager decode, TP rank 0): write the router's expert choices of the first
+    # SGLANG_TEST_KT_RECORD_ROUTING_ROWS decode tokens of every MoE layer to this file.
+    SGLANG_TEST_KT_RECORD_ROUTING = EnvStr(None)
+    SGLANG_TEST_KT_RECORD_ROUTING_ROWS = EnvInt(1024)
 
     # ===================================================================
     # AMD, ROCm, and AITER

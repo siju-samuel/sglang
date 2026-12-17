@@ -1,0 +1,17 @@
+\begin{table}[t]\centering\footnotesize\setlength{\tabcolsep}{3pt}
+\caption{End to end, Qwen3-235B-A22B-Instruct-2507 in FP8 (session Q, second host, four GPUs, 24 of 128 experts per layer on the GPUs, the rest on the CPU in kt-kernel's FP8 method): today's order against early reduction, six rounds, entries as in Table~\ref{tab:s} (94 MoE layers; rest: outside the 94 CPU steps). AR: today minus the arm without the MoE all-reduce, \textmu s per layer outside the CPU step, median of 6 rounds; recovered: early reduction's saving outside the CPU step as a share of that cost, median over the paired rounds. The CPU step at 2 and 4 requests includes one short prefill per window of 128 decode steps (Section~\ref{sec:e2e}).}
+\label{tab:b}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+requests & 1 & 2 & 4 & 8 & 16\\
+\midrule
+today, ms & 50.97 & 76.64 & 122.75 & 191.85 & 273.36\\
+early, \% & 3.2 (6) & 1.0 (6) & 2.2 (6) & 1.0 (6) & 0.6 (6)\\
+early, rest, \% & 3.3 (6) & 2.1 (6) & 1.3 (6) & 0.6 (6) & $-$0.2 (0)\\
+CPU, \textmu s & 340 & 606 & 1103 & 1790 & 2624\\
+CPU share, \% & 63 & 74 & 84 & 88 & 90\\
+AR, \textmu s & 16.9 & 20.9 & 24.7 & 27.6 & 25.0\\
+recovered, \% & 107 & 83 & 65 & 45 & $-$20\\
+\bottomrule
+\end{tabular}
+\end{table}

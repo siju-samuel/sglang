@@ -1,0 +1,18 @@
+\begin{figure}[t]\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.98\columnwidth,height=4.6cm,xlabel={GPUs},ylabel={saving per layer (\textmu s)},
+  xtick={2,4,6},xmin=1.7,xmax=6.3,ymin=0,ymax=36,legend style={font=\scriptsize,at={(0.01,0.99)},anchor=north west,
+  legend columns=2},tick label style={font=\scriptsize},label style={font=\footnotesize},
+  every axis plot/.append style={thick,mark size=1.6pt}]
+\addplot[color=gpu,mark=*] coordinates {(2,7.22) (4,10.94) (6,14.52)}; \addlegendentry{1 tok, proxy alone}
+\addplot[color=ok,mark=square*] coordinates {(2,7.62) (4,10.06) (6,13.07)}; \addlegendentry{4 tok, proxy alone}
+\addplot[color=cpu,mark=triangle*] coordinates {(2,8.01) (4,4.20) (6,2.00)}; \addlegendentry{16 tok, proxy alone}
+\addplot[color=ok,dashed,mark=square] coordinates {(2,7.45) (4,13.15) (6,18.67)}; \addlegendentry{4 tok, helpers}
+\addplot[color=cpu,dashed,mark=triangle] coordinates {(2,8.12) (4,12.58) (6,17.32)}; \addlegendentry{16 tok, helpers}
+\end{axis}
+\end{tikzpicture}
+\caption{Early reduction's saving over today's order per GPU count with a 100\us{} CPU step and a stand-in
+attention all-reduce (mean over the GPU work): the proxy alone writing every GPU (solid) and with one
+sleeping helper per other GPU (dashed).}
+\label{fig:scale}
+\end{figure}

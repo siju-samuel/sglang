@@ -272,6 +272,11 @@ class MixtralDecoderLayer(nn.Module):
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
         hidden_states = self.block_sparse_moe(hidden_states)
+        if getattr(self.block_sparse_moe.experts, "kt_output_reduced", False):
+            # The KT TP join already summed the MoE output over the TP ranks.
+            return self.ffn_boundary.complete_now(
+                hidden_states, forward_batch, already_reduced=True
+            )
         return self.ffn_boundary.finish(hidden_states, forward_batch)
 
 

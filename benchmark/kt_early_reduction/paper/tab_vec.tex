@@ -1,0 +1,21 @@
+\begin{table}[t]\centering\footnotesize\setlength{\tabcolsep}{1.5pt}
+\caption{Session G, four GPUs, three rounds (the first three rows of a Williams square, so positions are not balanced) after a discarded warm launch, every arm
+through the extension with rank 0's proxy: time per output token at batch size 1 and per decode step with 8
+and 16 concurrent requests (ms), the CPU expert step per MoE layer (\textmu s) and the rest (ms), medians
+over the rounds as in Table~\ref{tab:batch}. Today: today's order, rank 0 adds the CPU output, then the
+all-reduce; 16-byte: the same with 16-byte copies in the hand-off's kernels; 16-byte + AR: 16-byte plus an
+all-reduce of the same size during the CPU step, discarded. The session's early-reduction arm is not shown:
+another job used part of the host during its launches.}
+\label{tab:vec}
+\begin{tabular}{@{}lrrr@{\hspace{4pt}}rrr@{\hspace{4pt}}rrr@{}}
+\toprule
+& \multicolumn{3}{c}{batch 1} & \multicolumn{3}{c}{batch 8} & \multicolumn{3}{c}{batch 16}\\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}\cmidrule(l){8-10}
+& ms & CPU & rest & ms & CPU & rest & ms & CPU & rest\\
+\midrule
+today & 13.21 & 171 & 5.00 & 40.96 & 704 & 7.18 & 53.29 & 927 & 8.78\\
+16-byte & 13.21 & 171 & 4.98 & 39.86 & 699 & 6.34 & 51.38 & 918 & 7.28\\
+16-byte + AR & 13.25 & 171 & 5.01 & 39.86 & 700 & 6.29 & 51.49 & 922 & 7.27\\
+\bottomrule
+\end{tabular}
+\end{table}

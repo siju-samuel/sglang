@@ -1,0 +1,34 @@
+\begin{table}[t]\centering\footnotesize\setlength{\tabcolsep}{1.5pt}
+\caption{Sessions D to F, four GPUs, final build: time per output token at batch size 1 and per decode
+step with 8 and 16 concurrent requests (ms), the CPU expert step per MoE layer (\textmu s) and the rest of
+the token or step (ms; CPU: median of the launch's 128-token windows), median over the launches (one per
+round); each column is its own median, so rest is not ms minus 48 $\times$ CPU. Today: today's order;
+early: early reduction; + helpers: early reduction with three sleeping claimed helpers that write the CPU
+output with the proxy, waking 15 or 40\,\textmu s before the predicted end of the CPU step; control: today's
+order through early reduction's proxies. With helpers, the CPU column also holds the proxy's wait for the
+previous layer's claimed writes, which is timed with the CPU step.}
+\label{tab:batch}
+\begin{tabular}{@{}lrrr@{\hspace{5pt}}rrr@{\hspace{5pt}}rrr@{}}
+\toprule
+& \multicolumn{3}{c}{batch 1} & \multicolumn{3}{c}{batch 8} & \multicolumn{3}{c}{batch 16}\\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}\cmidrule(l){8-10}
+& ms & CPU & rest & ms & CPU & rest & ms & CPU & rest\\
+\midrule
+\multicolumn{10}{@{}l}{\emph{session D, two rounds}}\\
+today & 13.50 & 176 & 5.04 & 41.38 & 713 & 7.15 & 53.83 & 938 & 8.82\\
+early & 12.60 & 170 & 4.46 & 40.83 & 713 & 6.59 & 53.45 & 931 & 8.76\\
++ helpers, 15 & 12.64 & 173 & 4.32 & 41.12 & 717 & 6.71 & 54.44 & 957 & 8.52\\
+\midrule
+\multicolumn{10}{@{}l}{\emph{session E, three rounds}}\\
+today & 13.29 & 172 & 5.06 & 40.72 & 700 & 7.14 & 52.62 & 916 & 8.78\\
+early & 12.71 & 172 & 4.38 & 40.61 & 709 & 6.60 & 53.13 & 924 & 8.77\\
++ helpers, 15 & 12.75 & 173 & 4.45 & 40.51 & 706 & 6.63 & 53.09 & 929 & 8.53\\
++ helpers, 40 & 12.65 & 169 & 4.41 & 40.18 & 702 & 6.52 & 52.42 & 919 & 8.43\\
+\midrule
+\multicolumn{10}{@{}l}{\emph{session F, six rounds}}\\
+today & 13.28 & 173 & 5.01 & 40.84 & 701 & 7.15 & 52.84 & 917 & 8.85\\
+early & 12.81 & 173 & 4.44 & 40.44 & 704 & 6.62 & 53.15 & 925 & 8.78\\
+control & 13.39 & 174 & 5.01 & 40.86 & 703 & 7.11 & 53.08 & 923 & 8.78\\
+\bottomrule
+\end{tabular}
+\end{table}

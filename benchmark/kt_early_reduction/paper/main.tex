@@ -1,0 +1,1640 @@
+\ifdefined\pdfoutput\pdfoutput=1\fi
+\documentclass[10pt,twocolumn]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=0.85in]{geometry}
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{microtype}
+\DisableLigatures[-]{encoding = T1, family = tt*}  % keep "--flag" as two hyphens in \code
+\usepackage{xcolor}
+\usepackage{caption}
+\usepackage{tikz}
+\usepackage{pgfplots}
+\usepackage[hidelinks]{hyperref}
+\usepackage{url}
+\hypersetup{pdftitle={Hiding the MoE All-Reduce Behind the CPU Experts: Early Reduction for Multi-GPU Tensor-Parallel Hybrid Inference},pdfauthor={Siju Samuel}}
+\pgfplotsset{compat=1.17}
+\usetikzlibrary{arrows.meta,positioning,calc}
+
+\definecolor{gpu}{HTML}{0068B5}
+\definecolor{cpu}{HTML}{E96115}
+\definecolor{host}{HTML}{808080}
+\definecolor{ok}{HTML}{548235}
+
+\newcommand{\us}{\,\textmu s}
+\newcommand{\ms}{\,ms}
+\newcommand{\code}[1]{\texttt{#1}}
+\input{numbers.tex}
+
+\title{Hiding the MoE All-Reduce Behind the CPU Experts:\\ Early Reduction for Multi-GPU Tensor-Parallel Hybrid
+Inference}
+\author{Siju Samuel\\ Intel Corporation\\ \texttt{siju.samuel@intel.com}}
+\date{December 2026\DraftNote}
+
+\begin{document}
+\raggedbottom
+\maketitle
+
+\begin{abstract}
+Hybrid CPU--GPU inference serves a Mixture-of-Experts (MoE) model too large for GPU memory by computing
+some experts on the host CPU.
+With tensor parallelism, one GPU adds the CPU experts' output to its partial before the all-reduce of the partials,
+so the all-reduce waits for the CPU, the slowest party in small-batch decode; no hybrid system we know of takes it
+off that path without changing the layer's function.
+We all-reduce the GPU partials first, while the CPU experts run, and let the host write the CPU output and a
+completion word into each GPU's memory, where each GPU waits for and adds it; the decode step still records into one
+device graph, and an adaptive switch keeps today's order for large batches.
+In SGLang on four Intel Arc Pro B60 GPUs, decoding with Qwen3-235B-A22B in FP8 with 40 of each layer's 128 experts
+on the GPUs and recorded expert choices replayed so that every arm does the same expert work at every batch size,
+early reduction shortens the time per output token at batch size 1 by \RepOneEarlyMed\% in four balanced rounds,
+recovering \RepOneRecoverPairWholeMed\% of the MoE all-reduce's cost, and the decode step with 2 and 4 requests by
+\RepTwoEarlyMed{} and \RepFourEarlyMed\%; with 24 GPU experts and the model's own routing it shortens the token by
+\BigOneEarlyMed\%.
+For Qwen3-30B-A3B with 24 of 128 experts on four GPUs (an emulated split) on two Xeon hosts, it saves
+\ESFourLowOneEarlyRestPctRMed\% and \EXFourLowOneEarlyRestPctRMed\% of the token outside the CPU expert step.
+In a microbenchmark on two to six GPUs it saves \ScSaveTwoOneMin--\ScSaveSixOneMax\us{} per MoE layer for one token,
+while a broadcast of the CPU output between the GPUs saves nothing.
+Serving at 0.5 requests per second, early reduction shortens the median inter-token latency by
+\VLowItlEarlyDiffMed\% in each of three rounds, while its 99th percentile was longer in each (by a median of
+\VLowItlPEarlyLongerMed\%) for a reason we have not found; GSM8K scores are unchanged within the resolution of three runs.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+A Mixture-of-Experts (MoE) model activates a few experts per token but needs all of them resident.
+Hybrid CPU--GPU inference~\cite{fiddler,ktransformers,hybrimoe,daop} keeps attention, the router and some experts
+on the GPU and computes the rest on the host CPU, which has the memory and, on recent Xeons, AMX matrix units.
+Every MoE layer then contains a CPU hand-off.
+Moving that hand-off into GPU kernels removes host callbacks from the decode step and lets it record into one
+device graph~\cite{ostinato,gioffload}; on one Intel Arc Pro B60 with Qwen3-30B-A3B~\cite{qwen3} the CPU expert
+step becomes the critical path~\cite{gioffload}.
+
+More GPUs help such a deployment through memory and through speed: with tensor parallelism (TP)~\cite{megatron}
+each of $R$ GPUs holds and computes $1/R$ of the attention and of the GPU experts, which frees room for the key--value
+cache or for more experts and shortens every layer's GPU work (in our first session, TP on two GPUs cut the time per
+token outside the CPU expert step from \EATpOneRest{} to \EAGiarRest\ms; Appendix~\ref{app:earlier}), where a split
+of the layers across GPUs~\cite{llamacpp,ostinato} keeps one GPU's time per layer.
+But each TP layer ends with an all-reduce of the ranks' partial outputs, twice per transformer layer.
+In SGLang's hybrid MoE layer, as in AdaOffload's~\cite{adaoffload}, one rank adds the CPU experts' output to its
+partial before the MoE all-reduce, so the all-reduce starts only after the CPU has returned and sits on the critical
+path behind the slowest party of the layer.
+For Qwen3-235B-A22B in FP8 on four GPUs that hold 40 of each layer's 128 experts, with the routing held fixed across
+the arms, it costs \RepOneArCostWholeMed\us{} per MoE layer at batch size 1, \RepOneArSharePctWhole\% of the time per
+token (Section~\ref{sec:e2e}); this cost, with today's read of the CPU output from host memory, bounds what any
+reordering of the sum can save.
+No hybrid system we know of takes it off that path without changing the layer's function
+(Table~\ref{tab:related}): systems on one GPU have no reduction across GPUs, TP systems add the CPU's term first,
+Alcor~\cite{alcor}, concurrent with this work, adds it after the collective in expert-parallel serving, where each CPU
+result is needed on one GPU only, and KTransformers' expert deferral~\cite{ktransformers} adds some CPU experts'
+outputs in the next layer, which changes the function (it was off in all our runs).
+Overlap of collectives with computation~\cite{t3,flux,coconet} overlaps them with GPU work, but here the GPUs are idle,
+waiting for the CPU.
+Two micro-batches, one's GPU work and all-reduce overlapping the other's CPU
+step~\cite{nanoflow,sglangsrc,deepseekv3,domino,klotski}, need at least two requests and pay every hand-off and CPU
+step twice; where the CPU dominates they would hide the all-reduce too (Section~\ref{sec:e2e}), so early reduction's
+case is batch size 1, which a pipeline cannot split; at 2 requests an ideal pipeline would save more
+(Appendix~\ref{app:e2edet}).
+
+The layer's output is a sum of $R+1$ terms: the GPUs' partials and the CPU's output.
+Addition does not prescribe an order, and only the CPU's term arrives late.
+We therefore reduce the GPU terms first, while the CPU experts run, and add the CPU's term last, on every GPU; the
+host writes the CPU output into each GPU's memory, followed by a completion word that each GPU waits on in its own
+memory.
+We call this \emph{early reduction}.
+The reordering itself is the obvious one: partial collectives reduce the terms that have arrived~\cite{eagersgd},
+and Alcor adds the CPU's term after the collective where it is needed on one GPU.
+What TP adds, and what this paper builds and measures, is the delivery: one host thread must place a term that
+appears late in host memory into the memory of every GPU, each owned by another process, while every rank's decode
+step stays one recorded device graph with no host callbacks, and the cost of those writes must stay below the
+all-reduce it hides as GPUs and tokens are added.
+When the CPU step is the longer branch, the all-reduce leaves the critical path; when it is not, the layer saves only
+the time that today's add spends reading the CPU output from host memory.
+We also built the obvious alternative, \emph{host reduction}, in which a host thread sums the GPUs' partials while the
+experts run: it hides the reduction as well when the CPU step is long, but is slower than the GPUs' all-reduce when the
+GPU work is the longer branch, as earlier work on CPU reductions found~\cite{thunderep}.
+
+More GPUs change both sides of the trade: the all-reduce for one token grows from \ScTaTwoOne{} to \ScTaSixOne\us{}
+from two to six GPUs on our host, but one core writing the CPU output into every GPU in turn takes \ScTwSixteen\us{}
+per GPU for 16 tokens, which with six GPUs absorbs most of the saving.
+Helper threads that claim GPUs one at a time and sleep until the CPU step is about to end share the writes and, in
+the microbenchmark, bring back the saving for a fraction of a core each; and since the saving is bounded while the
+writes grow with the tokens, an adaptive switch takes early reduction for small batches and today's order above a
+token threshold.
+
+\paragraph{Contributions.}
+\begingroup\csname @beginparpenalty\endcsname=10000
+\begin{itemize}\itemsep 1pt
+\item Early reduction for tensor-parallel hybrid MoE layers (Sections~\ref{sec:design} and~\ref{sec:impl}): the GPU
+      partials are all-reduced during the CPU step, and one host thread writes the CPU experts' output and a
+      completion word into every rank's GPU memory, which every GPU waits for and adds, while the decode step still
+      records into one device graph; an adaptive switch keeps today's order above a token threshold.
+\item An end-to-end evaluation in SGLang~\cite{sglang,sglangsrc} with kt-kernel's CPU experts~\cite{ktsrc} on two
+      dual-socket Xeon hosts with up to four Arc Pro B60 GPUs, in balanced rounds against today's order with tuned
+      copies (Section~\ref{sec:e2e}): Qwen3-235B-A22B in FP8, which needs the CPU, with recorded expert choices
+      replayed in every arm, where early reduction shortened the token at batch size 1 by \RepOneEarlyMed\% and
+      recovered \RepOneRecoverPairWholeMed\% of the MoE all-reduce's cost; Qwen3-30B-A3B on two and four GPUs on both
+      hosts; and serving and GSM8K.
+\item An analysis of where the saving comes from and where it ends (Sections~\ref{sec:model}--\ref{sec:scale}): a
+      critical-path model whose terms, measured in the same sessions, account for the measured saving within
+      \ScModelErrFixed\us{} per layer on two to six GPUs; the host's writes, which grow with the tokens and the GPUs,
+      and the helpers that share them; and the two simpler deliveries, a broadcast between the GPUs, which saves
+      nothing, and a pull by every GPU, estimated slower here than the better of the host's two deliveries.
+\end{itemize}
+\endgroup
+
+\section{Background}
+\label{sec:background}
+
+\input{tab_related.tex}
+
+\paragraph{Hybrid MoE layer.}
+For $T$ tokens with hidden size $H$ the router picks $k$ experts per token.
+With the first $N$ of $E$ experts resident on the GPU, the layer output is
+$y=\sum_{j:\,e_j<N} w_j f_{e_j}(x)+\sum_{j:\,e_j\ge N} w_j f_{e_j}(x)$, the first sum on the GPU and the
+second on the CPU.
+For Qwen3-30B-A3B ($E=128$, $k=8$, $H=2048$) the CPU receives $2TH$ bytes and returns $2TH$ bytes, 4\,KB per token each way in BF16.
+
+\paragraph{GPU-initiated hand-off.}
+In the GPU-initiated form~\cite{ostinato,gioffload}, a dispatch kernel copies $x$, the expert ids and the
+routing weights to host memory and publishes a request sequence number.
+A host proxy thread polls for it, runs the CPU experts and writes their output to host memory.
+On Intel GPUs it then writes a completion word into device memory that is mapped into the host through the PCIe
+BAR; a kernel polls that word with acquire loads and then adds the CPU output to the GPU experts'
+output~\cite{gioffload}.
+All GPU-side steps are kernels on one in-order queue, so the decode step records into one XPU graph.
+
+\paragraph{Tensor parallelism.}
+With TP over $R$ GPUs, each GPU expert's two projections are split by columns and rows, and each rank computes a
+partial $p_r$ of the GPU sum; the layer output is $y=\sum_r p_r+c$, with $c$ the CPU experts' output.
+In SGLang's integration only TP rank 0 owns the CPU experts and their hand-off: it adds $c$ to $p_0$, and an
+all-reduce over the ranks then forms $y$ on every rank.
+For 1 to 16 tokens the all-reduce moves 4--64\,KB per GPU (8--128\,KB for Qwen3-235B-A22B), so its cost is latency, not bandwidth, and that latency
+grows with the number of GPUs.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[x=0.083cm,y=0.5cm,font=\scriptsize]
+  % (a) today
+  \node[anchor=west,font=\footnotesize\bfseries] at (-12,4.45) {(a) hand-off, then all-reduce};
+  \node[anchor=east] at (-1,3.6) {GPU 0}; \node[anchor=east] at (-1,2.8) {GPU 1}; \node[anchor=east] at (-1,2.0) {CPU};
+  \fill[gpu!60] (0,3.35) rectangle (28,3.85); \node at (14,3.6) {GPU experts};
+  \fill[gpu!60] (0,2.55) rectangle (28,3.05); \node at (14,2.8) {GPU experts};
+  \fill[cpu!70] (2,1.75) rectangle (62,2.25); \node at (32,2.0) {CPU experts};
+  \fill[gpu!30] (63,3.35) rectangle (67,3.85);
+  \fill[gpu] (67,3.35) rectangle (80,3.85); \fill[gpu] (67,2.55) rectangle (80,3.05);
+  \node at (73.5,3.6) {\color{white}AR}; \node at (73.5,2.8) {\color{white}AR};
+  \draw[-{Latex[length=1.2mm]}] (62,2.25) -- (63.5,3.35);
+  \draw[densely dotted] (80,1.6) -- (80,4.0); \node[anchor=north] at (80,1.6) {end};
+  % (b) early reduction
+  \begin{scope}[yshift=-1.9cm]
+  \node[anchor=west,font=\footnotesize\bfseries] at (-12,4.45) {(b) early reduction};
+  \node[anchor=east] at (-1,3.6) {GPU 0}; \node[anchor=east] at (-1,2.8) {GPU 1}; \node[anchor=east] at (-1,2.0) {CPU};
+  \fill[gpu!60] (0,3.35) rectangle (28,3.85); \node at (14,3.6) {GPU experts};
+  \fill[gpu!60] (0,2.55) rectangle (28,3.05); \node at (14,2.8) {GPU experts};
+  \fill[gpu] (28,3.35) rectangle (41,3.85); \fill[gpu] (28,2.55) rectangle (41,3.05);
+  \node at (34.5,3.6) {\color{white}AR}; \node at (34.5,2.8) {\color{white}AR};
+  \fill[cpu!70] (2,1.75) rectangle (62,2.25); \node at (32,2.0) {CPU experts};
+  \fill[cpu!35] (62,1.75) rectangle (64,2.25);
+  \fill[gpu!30] (65,3.35) rectangle (68,3.85); \fill[gpu!30] (65,2.55) rectangle (68,3.05);
+  \draw[-{Latex[length=1.2mm]}] (64,2.25) -- (65.3,3.35);
+  \draw[-{Latex[length=1.2mm]}] (64,2.25) -- (65.3,2.55);
+  \draw[densely dotted] (68,1.6) -- (68,4.0); \node[anchor=north] at (68,1.6) {end};
+  \end{scope}
+  % (c) host reduction
+  \begin{scope}[yshift=-3.8cm]
+  \node[anchor=west,font=\footnotesize\bfseries] at (-12,4.45) {(c) host reduction};
+  \node[anchor=east] at (-1,3.6) {GPU 0}; \node[anchor=east] at (-1,2.8) {GPU 1};
+  \node[anchor=east] at (-1,2.0) {CPU}; \node[anchor=east] at (-1,1.2) {reducer};
+  \fill[gpu!60] (0,3.35) rectangle (28,3.85); \node at (14,3.6) {GPU experts};
+  \fill[gpu!60] (0,2.55) rectangle (28,3.05); \node at (14,2.8) {GPU experts};
+  \fill[cpu!70] (2,1.75) rectangle (62,2.25); \node at (50,2.0) {CPU experts};
+  \fill[host!70] (30,0.95) rectangle (46,1.45); \node at (38,1.2) {\color{white}sum $q$};
+  \draw[-{Latex[length=1.2mm]}] (28,3.35) -- (30.5,1.45);
+  \draw[-{Latex[length=1.2mm]}] (28,2.55) -- (30.5,1.45);
+  \fill[cpu!35] (62,1.75) rectangle (64,2.25);
+  \fill[gpu!30] (65,3.35) rectangle (68,3.85); \fill[gpu!30] (65,2.55) rectangle (68,3.05);
+  \draw[-{Latex[length=1.2mm]}] (64,2.25) -- (65.3,3.35);
+  \draw[-{Latex[length=1.2mm]}] (64,2.25) -- (65.3,2.55);
+  \draw[densely dotted] (68,0.8) -- (68,4.0); \node[anchor=north] at (68,0.8) {end};
+  \end{scope}
+\end{tikzpicture}
+\caption{One MoE layer on two GPUs when the CPU experts are the longest branch (schematic, not to scale).
+(a) Today: GPU 0 waits for the CPU and adds its output (light), then an all-reduce (AR) runs on both GPUs.
+(b) Early reduction: the GPUs all-reduce their partials while the CPU experts run; after the experts, the host
+writes their output and a completion word into each GPU (light orange) and each GPU adds it (light).
+(c) Host reduction: a host thread sums the GPU partials while the experts run and writes the sum $q$ into both GPUs
+(the writes of $q$ are not drawn); the rest is as in (b).}
+\label{fig:timeline}
+\end{figure}
+
+\section{Reordering the sum}
+\label{sec:design}
+
+Figure~\ref{fig:timeline} contrasts the three designs.
+Each layer has a sequence number $s$ that increases by one per MoE layer and is the same on every rank.
+
+\paragraph{Early reduction, GPU side.}
+Rank 0 runs the dispatch kernel as before.
+Every rank computes its GPU partial $p_r$ and all-reduces it at once, so that every rank holds $\sum_r p_r$ while the
+CPU experts still run.
+A wait kernel then polls a completion word in the rank's own device memory until it reads $s$, and an add kernel
+computes $y=\mathrm{bf16}(\sum_r p_r+c)$ with $c$ read from a buffer in the same device memory.
+The wait is bounded so that a lost completion word cannot stall the GPU indefinitely; in our prototype a wait that runs out
+counts a timeout and the add proceeds with whatever the buffer holds, so a deployment would have to fail the step
+instead.
+No kernel reads host memory or waits on the other GPU after the all-reduce, and the all-reduce is the same
+collective as today's, recorded in the same graph.
+
+\paragraph{Early reduction, host side.}
+The proxy thread of rank 0 waits for the request, runs the CPU experts and writes $c$ into each GPU's mapped device
+memory, then writes $s$ into each GPU's completion word.
+Compared with the single-GPU hand-off it writes $c$ into $R$ GPUs instead of one host buffer, and nothing else
+changes on the host.
+
+\paragraph{Parallel delivery.}
+One core takes a time $t_w$ per GPU for these writes, which grows with the tokens, so with many GPUs rank 0 can
+share them with $W$ helper threads; without helpers, the proxy alone writes every GPU.
+A GPU's output and its completion word for one layer are always written by one thread, data first.
+In \emph{claimed delivery}, unlike with \emph{static owners}, no GPU has a fixed owner: after the CPU step the proxy
+claims GPUs upwards from GPU~0 and each helper downwards from its own start, a GPU going to whichever thread first
+moves its claim word from $s-1$ to $s$, and the proxy writes every GPU that no helper has claimed.
+A helper therefore never delays a GPU it has not claimed, and may sleep until shortly before the CPU step's predicted
+end (Appendix~\ref{app:delivery}).
+Because the wait accepts any word at or above $s$ (below), a GPU that is a layer behind can be released by the next
+layer's word from another thread, so claimed delivery relies on the same cross-core assumption as host reduction.
+Helpers sit on the proxy's socket, next to the CPU output they read, and write across the socket boundary like the
+proxy does.
+
+\paragraph{Host reduction.}
+Here the GPUs issue no collective.
+Every rank's publish kernel copies $p_r$ into host memory of its own process and stores $s$ into a sequence word
+next to it with a release.
+For every other rank a \emph{peer} thread on that rank's socket waits for the word and copies $p_r$ into a
+shared-memory segment whose pages live on rank 0's socket.
+On rank 0's socket a \emph{reducer} thread waits for all partials, sums them in fp32, writes the sum $q$ into each
+GPU's mapped device memory and publishes $s$ to the proxy.
+The proxy runs the CPU experts, writes $c$ into each GPU, waits for the reducer's $s$, and writes the completion
+words.
+Each GPU computes $y=\mathrm{bf16}(q+c)$.
+The reducer works while the proxy computes, so when the experts are the longer branch the host's work after them is
+the same as in early reduction.
+
+\paragraph{Ordering.}
+The device regions are mapped write-combining.
+The designs rely on three assumptions about the order in which the host's stores reach a GPU:
+\begin{enumerate}\itemsep 1pt
+\item\label{asm:core} \emph{One core.} Stores that one core issues before an \code{sfence} become globally visible
+      before the stores it issues after it~\cite{intelsdm}, and posted PCIe writes on one path to one device are not
+      reordered.
+\item\label{asm:cross} \emph{Across cores.} A store that one core's \code{sfence} has made globally visible is
+      ordered before stores that another core makes after observing it, also for write-combining stores to device
+      memory. Only host reduction and claimed delivery need this.
+\item\label{asm:stale} \emph{No stale reads.} After the acquire on its completion word, a GPU's loads see the
+      inbound writes and not stale cached copies of a reused buffer.
+\end{enumerate}
+The proxy writes $c$, issues an \code{sfence}, writes the completion words and fences again; by
+assumption~\ref{asm:core} each GPU receives its completion word after its data, and the GPU's acquire on the word
+orders its later loads of $c$.
+In host reduction the reducer writes $q$, fences, and publishes $s$ with a release store, which the proxy acquires
+before it writes the completion words.
+In claimed delivery a GPU still waiting for layer $s$ may read the word of layer $s+1$ from another thread than the
+one that wrote its data of $s$; the proxy acquires that thread's record that the GPU is written before it starts
+layer $s+1$.
+A design that does not rely on assumption~\ref{asm:cross} lets each GPU also wait on a word that the reducer writes
+after $q$, and keeps one completion word per buffer parity, so that only the word of $s$ releases a wait for $s$.
+
+\smallskip\noindent\emph{Two buffers suffice.}
+Rank~0 may start the next layer before another rank has read this layer's CPU output, since nothing orders rank~0's
+next dispatch after the other ranks' adds.
+Each GPU therefore holds two CPU-output buffers, chosen by the parity of $s$, and the wait accepts any completion
+word at or above $s$.
+\emph{Claim:} the host never overwrites a CPU-output buffer that a rank has yet to read.
+\emph{Argument:} the host reuses the buffer of layer $s$ for layer $s+2$, after rank~0 has dispatched it; rank~0
+dispatches layer $s+2$ only after its all-reduce of layer $s+1$ (early reduction) or its wait for the sum of layer
+$s+1$ (host reduction); and both need every other rank to have finished layer $s$.
+The pre-sum $q$ needs one buffer: the reducer writes $q$ for layer $s+1$ only after all partials of layer $s+1$,
+which each GPU publishes after it has read $q$ for layer $s$.
+
+\smallskip
+Sections~\ref{sec:micro} and~\ref{sec:scale} check every element of every result against a reference on the device,
+also in runs that put GPUs a layer behind, and found no violation of these assumptions, which is evidence, not proof.
+The case that needs assumption~\ref{asm:cross} in claimed delivery, a GPU released by a word from another thread than
+its data's, is untested: those checks did not record whether two layers' writers differed (Appendix~\ref{app:delivery}).
+End to end, every arm delivers through the proxy alone, which writes each GPU's data and words itself, so the
+sessions of Section~\ref{sec:e2e} rely only on assumptions~\ref{asm:core} and~\ref{asm:stale}.
+
+\paragraph{Rounding.}
+Today's order rounds to BF16 after GPU 0 adds $c$ and inside the all-reduce; early reduction rounds inside the
+all-reduce and after adding $c$: the all-reduce's own roundings, which depend on its algorithm for more than two
+GPUs, plus one, in another order.
+Host reduction keeps $q$ in fp32 and rounds once.
+The three can differ in the last bit of some elements, and greedy decoding can then pick another token.
+
+\section{Implementation}
+\label{sec:impl}
+
+The designs are a SYCL extension for PyTorch on Level Zero~\cite{levelzero} of about 1,680 lines, including its
+test kernels, with the same handler interface to kt-kernel as the single-GPU hand-off~\cite{gioffload}; the SGLang
+side adds about 110 lines to the single-GPU integration, and about 50 more for the control and the switches of
+Section~\ref{sec:e2e} (Appendix~\ref{app:config}).
+
+\paragraph{Writing into another process's GPU.}
+SGLang runs one process per TP rank, and each process owns its GPU's memory.
+Each rank allocates a device region in 2\,MiB units (2\,MiB for Qwen3-30B-A3B and 4\,MiB for Qwen3-235B-A22B at
+64 tokens) and maps it into its own address space through its Level Zero IPC
+handle, as for the single-GPU completion word~\cite{gioffload}; on our driver the handle carries a dma-buf file
+descriptor, which is an implementation detail rather than part of the Level Zero specification.
+Every rank keeps that descriptor open and publishes its process id and descriptor number in a shared segment;
+rank 0 duplicates each other rank's descriptor with \code{pidfd\_getfd}~\cite{pidfdgetfd} and maps every rank's
+region too.
+For that, our prototype lets every rank be traced by any process of the same user (\code{PR\_SET\_PTRACER} with
+\code{PR\_SET\_PTRACER\_ANY}); a deployment should name rank~0's process instead, or pass the descriptors over a
+Unix-domain socket.
+Rank 0's host threads can then store into every GPU's memory; no GPU maps anything of another's.
+Both designs need this, because every rank needs $c$.
+
+\paragraph{Cross-socket copies.}
+In host reduction the partial of a rank on the other socket crosses the socket boundary once, in the peer thread's
+copy.
+With ordinary stores, each store to a line that the reducer on the other socket has read must first take
+ownership of it back across the socket interconnect; for a 16\,KB partial that made the copy
+\PlainCopyUs\us{} instead of \NtCopyUs\us{} with non-temporal stores, which write the lines without reading or
+owning them (Section~\ref{sec:micro}).
+All data writes into device memory use non-temporal stores as well, which suit the write-combining mapping; the
+completion words are plain stores.
+
+\paragraph{Host threads.}
+The CPU experts run on kt-kernel's thread pool; the designs add host threads outside it, each pinned to its own
+core: today's path and early reduction add the proxy, which also calls the experts, host reduction a reducer and one
+peer thread per other rank, and parallel delivery its $W$ helpers.
+Each polls while work is expected and falls back to short sleeps after 2\,ms without a request; helpers set their
+timer slack to 1\us{} (\code{PR\_SET\_TIMERSLACK}), since the default 50\us{} would exceed their 15\us{} margin, and nap for
+20\us{} between CPU steps and for 1\,ms after 2\,ms without work.
+A polling thread occupies its core whether or not it has work, so we report each design's cost as busy cores: the
+CPU time of its threads (\code{pthread\_getcpuclockid}) over the wall time of the timed replays.
+Two host threads must not share a core: when the proxies of two designs under test shared one, the idle one's
+wake-ups added \SharedCoreCpuUs\us{} to each CPU step of the active one and made host reduction look hardly better
+than today's order (\SharedCoreJoinUs{} against \SharedCoreGiUs\us{} per layer, against \SepCoreJoinUs{} and
+\SepCoreGiUs\us{} with one core each); every other number in this paper comes from runs with one core per host
+thread.
+
+\paragraph{SGLang.}
+The MoE wrapper of SGLang's kt-kernel integration gains a TP path for any TP size, taken on every rank for every
+forward batch of at most 64 tokens, the same condition as the single-GPU hand-off: decode steps, recorded in graphs,
+and short prefills, which run eagerly (with at most 16 running requests, as in our runs, decode batches have at most
+16 tokens).
+The first such call creates the shared state on each rank in turn, between barriers on the TP group's CPU process
+group.
+With early reduction the wrapper all-reduces the GPU experts' output through SGLang's TP all-reduce (oneCCL, recorded
+in the graph) before the wait and add kernels and marks the layer's output as already reduced; the Qwen3-MoE decoder
+layer completes it through SGLang's existing path for producers that fuse the output sum, which skips the all-reduce
+but keeps the residual update.
+Larger batches use the unchanged path.
+The adaptive switch takes early reduction only for batches of at most
+\code{SGLANG\_KT\_EARLY\_ALL\_REDUCE\_MAX\_TOKENS} tokens, chosen when each batch size's graph is captured; for larger
+ones the graph records today's order: rank~0's proxy, which sees the token count, writes only rank~0's completion
+word, and rank~0 adds the CPU output from host memory before the all-reduce.
+The end-to-end sessions use the \emph{end-to-end build}: the final build of Section~\ref{sec:scale} with 16-byte loads
+and stores in every hand-off kernel and the adaptive switch; earlier sessions ran builds that differ in the number of
+CPU-output buffers, the wait and the delivery (Appendix~\ref{app:builds}).
+
+\section{When each design wins}
+\label{sec:model}
+
+\begin{table}[t]\centering\footnotesize\setlength{\tabcolsep}{3pt}
+\caption{Symbols.}
+\label{tab:symbols}
+\begin{tabular}{@{}l>{\raggedright\arraybackslash}p{0.84\columnwidth}@{}}
+\toprule
+$R$, $T$ & GPUs (TP ranks); tokens in the batch\\
+$s$ & the layer's sequence number, the same on every rank; GPUs wait for a completion word $\ge s$\\
+$W$ & helper threads that share the host's writes into the GPUs\\
+$t_c$ & the CPU expert step\\
+$t_g$ & the GPU work up to the partials\\
+$t_a$ & the all-reduce of the GPU partials\\
+$t_d$ & the extra time of today's add, which reads the CPU output from host memory\\
+$t_o$ & the host's writes after the CPU step: the CPU output and the completion words, into every GPU\\
+$t_w$ & the proxy's writes per GPU, $t_o\approx t_{o,0}+R\,t_w$\\
+$t_r$ & what host reduction adds to the GPU branch: publishing the partials, the peer copy, the sum, its writes\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+A layer has two branches that meet at the combine: the CPU experts, taking $t_c$, and the GPU work up to the
+partials, taking $t_g$.
+With the other symbols of Table~\ref{tab:symbols}, where $t_d$ is today's read of the CPU output from host memory
+(both new designs read it from device memory), a layer takes
+\begin{align*}
+\text{today:}\quad &\max(t_c,\,t_g)+t_d+t_a,\\
+\text{early:}\quad &\max(t_c+t_o,\,t_g+t_a),\\
+\text{host:}\quad &\max(t_c+t_o,\,t_g+t_r),
+\end{align*}
+leaving out the rest of the hand-off's cost, which all three designs pay in series with both branches on the GPU's
+queue (Section~\ref{sec:micro}; we have not attributed it to the dispatch, wait or add kernel).
+Early reduction is never slower than today's order while $t_o\le t_a+t_d$, since each term of its maximum is then at
+most today's time.
+It saves $t_a+t_d-t_o$ once $t_c\ge t_g$ and $t_c+t_o\ge t_g+t_a$, that is, once the CPU step covers the GPU work
+and, with the host's writes, also the all-reduce (while $t_o\le t_a$, as on two GPUs, the second condition implies
+the first).
+With the GPU branch longer ($t_g\ge t_c$ and $t_g+t_a\ge t_c+t_o$) it saves $t_d$; in between ($t_c\ge t_g$ but
+$t_c+t_o<t_g+t_a$) $t_c-t_g+t_d$; and when the GPU work is longer but the CPU branch still ends last, possible only
+while $t_o>t_a$, $t_g+t_a+t_d-t_c-t_o$, less than $t_d$.
+Host reduction equals early reduction once $t_c+t_o\ge t_g+\max(t_a,t_r)$, is slower otherwise by up to $t_r-t_a$, on
+our host \TrMinusTaOne, \TrMinusTaFour{} and \TrMinusTaSixteen\us{} for 1, 4 and 16 tokens (Section~\ref{sec:micro}),
+and beats today's order once $t_c>t_g+t_r-t_a-t_d$.
+On two GPUs $t_o$ is \ToOne, \ToFour{} and \ToSixteen\us{} for 1, 4 and 16 tokens, at least \ToMarginMin\us{} below
+$t_a+t_d$.
+With $R$ GPUs one core writes them in turn, so $t_o\approx t_{o,0}+R\,t_w$, with $t_w$ = \ScTwOne, \ScTwFour{} and
+\ScTwSixteen\us{} per GPU (a fit over two, four and six GPUs, Section~\ref{sec:scale}); $t_a$ grows by less per GPU
+for 16 tokens, so the margin $t_a+t_d-t_o$ shrinks with $R$ for many tokens and grows for few.
+With $W$ helpers the writes take about $\lceil R/(W+1)\rceil\,t_w$, plus what concurrent writers cost each other; the
+measured savings with one helper per other GPU stay \CoParGapMin--\CoParGapMax\us{} below this estimate
+(Table~\ref{tab:cost} in Appendix~\ref{app:micro2}), so it overestimates the saving.
+In the hybrid decode step the CPU experts are the longer branch at small batches, which is where the reordering
+pays.
+
+\section{Microbenchmark}
+\label{sec:micro}
+
+\input{tab_setup.tex}
+
+\paragraph{Method.}
+Two processes, one per GPU, each record 48 layers into one XPU graph (and, for comparison, run them eagerly).
+A layer is the dispatch (rank 0), a matrix product that stands in for the GPU experts ($T\times 2048$ by
+$2048\times n$, $n\in\{0,4096,8192\}$), a kernel that writes a known partial, and the layer's combine.
+Rank 0's proxy replaces the CPU experts by writing a known output, which takes \StandOne, \StandFour{} and
+\StandSixteen\us{} for 1, 4 and 16 tokens, and then spinning until $t_c$ has passed since the request.
+All partials and CPU outputs are multiples of $1/64$ below 2 in magnitude, so the fp32 sums are exact, and every
+element of a result can be compared bit for bit with the value that the path's own rounding order produces.
+The modes are: \emph{floor}, the GPU work with no hand-off and no communication; \emph{hand-off only}, today's
+hand-off without the all-reduce (a wrong sum, timing only); \emph{hand-off + oneCCL} and \emph{hand-off + symm},
+today's order with a oneCCL~\cite{oneccl} all-reduce or a one-shot all-reduce on PyTorch symmetric
+memory~\cite{torchsymm} (the Triton kernel of SGLang pull request 43060 for XPU); \emph{early} with either; and host
+reduction (``join'' in the tables and figures).
+A second session adds today's order with $c$ read from device memory, where early reduction's proxy writes it, to
+measure $t_d$.
+A run times 100 graph replays, or 25 eager runs, after warm-up and reports the median per layer; except for the
+design steps, each configuration ran in two repetitions in mirrored order, all modes of a table in one session, and
+the tables give their mean (the repetitions differed by a median of \GRepMed\us{} per layer, 90th percentile
+\GRepPninety, largest \GRepMax\us).
+Table~\ref{tab:setup} lists the platform.
+
+\paragraph{The all-reduce on the critical path.}
+Table~\ref{tab:floor} (Appendix~\ref{app:micro}) isolates the all-reduce: recorded in a graph it costs \ArGraphMin--\ArGraphMax\us{} per
+layer for 1--16 tokens with either implementation, and \ArEagerMin--\ArEagerMax\us{} eagerly.
+Today's path pays it after the hand-off: in the graph, hand-off + oneCCL is \GiArOverGiUs\us{} per layer slower
+than the hand-off alone with a 100\us{} CPU step.
+
+\paragraph{Regimes.}
+Table~\ref{tab:grid} (Appendix~\ref{app:micro}) covers CPU steps of 0, 25 and 100\us, with and without the stand-in
+GPU work.
+We measure $t_r$ as host reduction's time minus the hand-off-only time, plus $t_d$, with no CPU step and the larger
+stand-in GPU work: \TrOne, \TrFour{} and \TrSixteen\us{} for 1, 4 and 16 tokens, against an all-reduce of \TaOne,
+\TaFour{} and \TaSixteen\us.
+In the \NumEarlyCpu{} configurations where the CPU branch is the longer one for early reduction
+($t_c+t_o\ge t_g+t_a$, with $t_g$ the floor's time minus the floor without GPU work and $t_o$ from each
+configuration's own early run; bold), it saves \EarlyCpuUsMin--\EarlyCpuUsMax\us{} per layer,
+\EarlyWinMin--\EarlyWinMax\% against the better all-reduce, and is within \EarlyGapMax\us{} of the hand-off-only
+reference, which has no all-reduce.
+Where the stand-in GPU work is the longer branch, early reduction is \EarlyGpuUsMin--\EarlyGpuUsMax\us{}
+(\EarlyGpuWinMin--\EarlyGpuWinMax\%) faster, within \EarlyGpuTdErrMax\us{} of $t_d$ (Table~\ref{tab:model}).
+With neither a CPU step nor GPU work the all-reduce itself is the longest branch for \ArBoundTokens{} tokens, and
+early reduction still saves \EarlyArUsMin--\EarlyArUsMax\us, up to \EarlyArPctMax\% of these short layers (4 tokens
+take \NoWorkEarly\us{} per layer with early reduction, against \NoWorkToday\us{} for today's order and
+\NoWorkHand\us{} for the hand-off alone).
+In the \NumJoinHidden{} configurations where the CPU branch also hides the host's sum
+($t_c+t_o\ge t_g+\max(t_a,t_r)$; bold in host reduction's column), host reduction is within \EarlyJoinGapMax\us{} of
+early reduction; elsewhere it is up to \LoseMax\% slower than today's order and up to \JoinOverEarlyMax\% slower than
+early reduction.
+
+\input{tab_model.tex}
+
+\paragraph{Checking the model.}
+Table~\ref{tab:model} gives the model's terms for 1, 4 and 16 tokens from the second session.
+The hand-off adds the same time to the floor with and without GPU work, so it is in series with both branches, as
+the model assumes.
+With the CPU branch longer, the predicted saving $t_a+t_d-t_o$ is within \ModelCpuErrMax\us{} of the measured one;
+with the GPU work longer, early reduction saves $t_d$ within \ModelGpuErrMax\us, close to a consistency check, since
+$t_d$ is measured in the same configurations; over all \NumCfg{} configurations of that session the model's saving,
+$\max(t_c,t_g)+t_d+t_a-\max(t_c+t_o,t_g+t_a)$, is within \ModelAllErrMax\us{} of the measured one.
+
+\input{fig_cross.tex}
+
+\paragraph{Crossover.}
+Figure~\ref{fig:cross} sweeps the CPU step across \CrossGpuUs\us{} of GPU work for 4 tokens and plots each
+design's saving over today's order (Table~\ref{tab:cross} in Appendix~\ref{app:micro} gives 1, 4 and 16 tokens).
+Today's path follows $\max(t_c,t_g)$ plus a constant $t_d+t_a$.
+Early reduction saves $t_d$ while the GPU branch is longer and comes within $t_o$ of the hand-off-only bound once
+the CPU step is; over the sweep it is never slower than the better all-reduce, and from $t_c=150$\us{} it is
+\CrossEarlyGainMin--\CrossEarlyGainMax\us{} per layer faster.
+Host reduction stays flat at $t_g+t_r$ until the CPU step passes it, and the model's crossover with today's order,
+$t_g+t_r-t_a-t_d$, is within \CrossRuleErrMax\us{} of the measured one, interpolated linearly between the swept
+points; at one 16-token point it was ahead of early reduction (Appendix~\ref{app:micro}).
+
+\paragraph{Correctness.}
+In the verification runs every element of every layer's result was compared on the device with the expected
+value: \CheckTotal{} layer results of 4 tokens (8,192 elements each, on both GPUs) across all modes, with CPU steps
+of 0 and 50\us{} and 4096-column GPU work, in graph and eager execution, \CheckEarly{} of them with early reduction,
+and \CheckSecond{} more in the second session.
+None was wrong, and no wait timed out; warm-up steps were not checked.
+A first version with one CPU-output buffer per GPU passed in the timed graph replays but produced wrong elements and
+timed-out waits on rank 1 in eager execution, where rank 1 can fall a layer behind; the second buffer fixes that.
+
+\paragraph{Eager execution and the hand-off's copies.}
+Without a graph the all-reduce costs more, and early reduction helps only after long CPU steps or with 16 tokens
+(Appendix~\ref{app:micro2}, Table~\ref{tab:eager}).
+Moving 16 bytes per work-item instead of one 2-byte element in the dispatch kernel and in today's add shortens the
+hand-off at every token count (Table~\ref{tab:vc}); the other microbenchmark results use the element-wise kernels,
+except the four-GPU sessions with 16-byte copies in Section~\ref{sec:scale}, and the end-to-end sessions use the
+16-byte copies in every arm.
+
+\section{More GPUs}
+\label{sec:scale}
+
+\input{tab_scale.tex}
+
+\paragraph{Method.}
+The microbenchmark ran with two, four and six GPUs, one process per GPU with its threads on its GPU's socket, in one
+session per GPU count with all modes in one build, recorded graphs and two repetitions in mirrored order (which
+differed by a median of \ScRepMed\us{} per layer, 90th percentile \ScRepPninety\us), for 1, 4 and 16 tokens, CPU
+steps of 0, 25 and 100\us, and stand-in GPU work of 0, 8192 or $16384/R$ columns per GPU, the last keeping the
+layer's total GPU work constant.
+With more than two GPUs oneCCL's order of summation is not the reference's, so the known partials and CPU outputs are
+multiples of $1/64$ of magnitude at most $1/4$, whose sums of up to seven terms are exact in BF16 in any order; the
+verification runs checked \ScCheckTotal{} layer results on all ranks, and none was wrong and no wait timed out.
+These sessions have no stand-in for the attention all-reduce, which does not matter with the proxy alone, since the
+proxy writes every GPU before it takes the next request.
+
+\paragraph{The terms.}
+Table~\ref{tab:scale} gives the model's terms per GPU count.
+From two to six GPUs the all-reduce grows from \ScTaTwoOne{} to \ScTaSixOne\us{} for one token and from
+\ScTaTwoSixteen{} to \ScTaSixSixteen\us{} for 16, $t_o$ by $t_w$ per GPU, to \ScToSixSixteen\us{} for 16 tokens on
+six, and host reduction's $t_r$ fastest, to \ScTrSixSixteen\us, since the reducer sums more partials and more of
+them cross the socket boundary.
+Over all \ScNumCfg{} configurations the model predicts early reduction's saving within \ScModelErr\us{} with each
+configuration's own $t_o$; with one $t_o$ per GPU count and token count the largest error is \ScModelErrFixed\us,
+against a measured saving of \ScModelErrFixedSave\us{} there, the median error is \ScModelErrRelMed\% of the measured
+saving, and the error exceeds \ScModelErr\us{} in \ScModelErrFixedN{} configurations.
+Both take $t_o$ from the same sessions, so this checks the model's critical path rather than predicting the saving
+from independent measurements.
+Early reduction was not slower than today's order in any of them.
+
+\paragraph{Savings.}
+With a 100\us{} CPU step, early reduction saves \ScSaveTwoOneMin--\ScSaveTwoOneMax,
+\ScSaveFourOneMin--\ScSaveFourOneMax{} and \ScSaveSixOneMin--\ScSaveSixOneMax\us{} per layer for one token on two,
+four and six GPUs, following $t_a$: with the same total GPU work a layer takes \ScStrongTodayTwo, \ScStrongTodayFour{}
+and \ScStrongTodaySix\us{} with today's order and \ScStrongEarlyTwo, \ScStrongEarlyFour{} and \ScStrongEarlySix\us{}
+with early reduction.
+For 16 tokens the saving shrinks, from \ScSaveTwoSixteenMin--\ScSaveTwoSixteenMax\us{} on two GPUs to
+\ScSaveSixSixteenMin--\ScSaveSixSixteenMax\us{} on six, as $t_o$ approaches $t_a+t_d$; extrapolating both linearly,
+$t_o$ would exceed $t_a+t_d$ at about \ScBreakEven{} GPUs, so that from \ScBreakEvenNext{} GPUs on the proxy alone
+would stop saving for 16 tokens, and after 170\us{} CPU steps it already does on four (below).
+Host reduction loses more with every GPU, up to \ScJoinLossMax\us{} per layer against today's order on six GPUs.
+
+\paragraph{Parallel delivery.}
+In a model the attention block's all-reduce between two MoE layers makes the next layer's dispatch wait until every
+GPU has added this layer's CPU output, so a delivery is only as fast as its last GPU; the delivery sessions add a
+stand-in for that all-reduce at the start of every layer and compare, with CPU steps of 0, 100 and 170\us, the proxy
+alone, static owners and claimed delivery with one, two or one helper per other GPU, spinning or sleeping
+(Figure~\ref{fig:scale}; Table~\ref{tab:cost} and Appendices~\ref{app:micro2} and~\ref{app:delivery}).
+With a 100\us{} CPU step on six GPUs, one sleeping helper per other GPU raises early reduction's saving for 16 tokens
+from \CoSixSerialSixteenMin--\CoSixSerialSixteenMax\us{} per layer with the proxy alone to
+\CoSixSleepASixteenMin--\CoSixSleepASixteenMax\us, as much as spinning helpers save; on four GPUs three sleeping
+helpers save \CoFourSleepASixteenMin--\CoFourSleepASixteenMax\us, against \CoFourSerialSixteenMin--\CoFourSerialSixteenMax\us{}
+for the proxy alone, and on two GPUs a helper gains nothing.
+After 170\us{} CPU steps, close to the end-to-end CPU step at batch size 1, the proxy's writes for 16 tokens took up to
+\CoWrLongRatioMax{} times as long as after 100\us{} steps on four and six GPUs, so that early reduction with the proxy
+alone was then slower than today's order there, while one sleeping helper per other GPU still saved time
+(Table~\ref{tab:anom}); every checked layer result was correct and no wait timed out.
+
+\input{fig_scale.tex}
+
+\paragraph{Host cores.}
+A polling thread costs a core: five sleeping helpers on six GPUs add \CoSixSleepHelperPct\% of a core each with a
+100\us{} CPU step, and on our host the CPU experts use 120 of 256 cores (Table~\ref{tab:cost},
+Appendix~\ref{app:micro2}).
+
+\paragraph{The simpler deliveries.}
+Two simpler ways to get $c$ to every GPU after the early all-reduce need no host stores into GPU memory; session Y
+measures both on the first host's two, four and six GPUs with the end-to-end build and a stand-in attention all-reduce
+per layer (Table~\ref{tab:alt} in Appendix~\ref{app:micro2}).
+A broadcast, rank~0's GPU reading $c$ as today's add does and a second all-reduce sending it on, puts a collective
+back after the CPU step and saved \AltBcastSaveMin{} to \AltBcastSaveMax\us{} per layer against today's order, that
+is nothing.
+A pull, every GPU reading $c$ from host memory itself, needs a copy between processes in our prototype, whose
+kernels can read host memory only through one process's driver allocations: without that copy it beat early
+reduction with the proxy alone by \AltPullOverEarlyOneMin{} to \AltPullOverEarlyOneMax\us{} per layer for one token,
+but with the copy, measured on the CPU, it beat the better of the two pushes in \AltPullCopyWinsHelp{} of the nine
+configurations.
+In our prototype, then, the host's stores are the cheaper delivery; where every rank's process can map one host
+segment for its GPU's kernels, a pull may be the better delivery for large batches.
+
+\section{End-to-end evaluation}
+\label{sec:e2e}
+
+\input{tab_glossary.tex}
+\input{fig_s.tex}
+
+\paragraph{Setup.}
+Table~\ref{tab:glossary} lists the arms, the delivery variants and the sessions.
+We serve Qwen3-30B-A3B in BF16 with SGLang on two hosts with Arc Pro B60 GPUs (Table~\ref{tab:setup}): a dual-socket
+Xeon 6980P (session S), whose CPU experts run on 120 kt-kernel threads in two pools, and a dual-socket Xeon 8592+
+with four NUMA nodes (session X), on 96 threads in four pools; the earlier sessions A to G are in
+Appendix~\ref{app:earlier}.
+Decode records into full XPU graphs for 1, 2, 4, 8 and 16 requests (context length 8192), and the CPU side uses the
+fine task split and the keep-warm helpers of~\cite{gioffload}.
+On each host we run four GPUs, two per socket, with 24 or 96 of each layer's 128 experts on the GPUs, so that the CPU
+step is long or short, and two GPUs, one per socket, with 24.
+The model's 61\,GB would fit in four 24\,GB GPUs, so the four-GPU configurations emulate a deployment whose GPUs hold
+19\% or 75\% of the experts (two GPUs cannot hold it without the CPU); sessions Q and R serve Qwen3-235B-A22B, which
+needs the CPU.
+Every arm, the baseline included, uses the graph-capturable GPU-initiated hand-off of~\cite{gioffload} (SGLang pull
+request 54308) through our extension's join, with rank~0's proxy and 16-byte copies (Section~\ref{sec:micro}), so the
+baseline is today's order at its best: rank~0 adds the CPU output, then the all-reduce.
+SGLang's default host-orchestrated hand-off does not record into a full decode graph; its step was \HRatioMin{} to
+\HRatioMax{} times as long as that baseline's with 2 to 16 requests (session H, Appendix~\ref{app:e2edet}).
+Against the baseline we run early reduction; on four GPUs an adaptive switch that takes early reduction up to 4
+tokens and today's order above, where the proxy's writes into four GPUs approach $t_a+t_d$
+(Section~\ref{sec:scale}); and today's order without the MoE all-reduce, which gives wrong outputs but times the
+all-reduce on the critical path.
+Each launch measures the time per output token at batch size 1 (two prompts, 128 greedy tokens each) and the decode
+step with 2, 4, 8 and 16 concurrent requests (128 tokens each); rank~0's proxy times the CPU step in every arm, as the
+median over the launch's windows of 128 decode steps of every MoE layer, and the rest of a step, its time less its 48
+CPU steps, holds the GPU work, both all-reduces of every layer, the hand-off's kernels and the scheduler's host time.
+
+\paragraph{Design and controls.}
+On each host a discarded warm launch is followed by six rounds, in which the three configurations run as blocks whose
+order rotates; within a four-GPU block the three arms take the six orders of a Williams design, so that each arm is in
+each position twice and follows each other arm equally often, the two-GPU pair alternates, and the arm without the
+all-reduce follows each four-GPU block in every other round.
+A sampler logs the clocks and which processes hold a GPU; a launch starts only when no other process holds one, and
+a launch that overlapped another GPU holder, or another user's job on our cores, was repeated at the end of the
+session (\ESRepeatText{} in session S and \EXRepeatText{} in session X; Appendix~\ref{app:e2edet}).
+Up to 4 tokens the adaptive arm runs early reduction's code, so their difference measures the variation between
+launches: outside the CPU step, \ESAaRestAbsMed\% and \EXAaRestAbsMed\% in the median on the two hosts.
+
+\paragraph{What we count.}
+Early reduction does not change the CPU's work, but with the model's own routing the router's choices differ between
+launches and arms, and the CPU step with them: on the second host with four GPUs, 24 GPU experts and 16 requests early
+reduction's was \EXFourLowSixteenEarlyCpuShortMin{} to \EXFourLowSixteenEarlyCpuShortMax\us{} per layer shorter than
+today's in all six rounds, and on the first host the differences went both ways (Appendix~\ref{app:e2edet}).
+The arm without the all-reduce gives wrong outputs, so its router picks other experts.
+In sessions S, X and Q we therefore count as early reduction's gain only the saving outside the CPU step (the
+dashed lines of Figure~\ref{fig:s} and the ``rest'' rows of Table~\ref{tab:s} in Appendix~\ref{app:ci}), as a share of
+today's whole step, and
+compare the arm without the all-reduce only there; session R fixes the routing.
+
+\paragraph{Results.}
+Figure~\ref{fig:s} gives the six rounds on each host, and Table~\ref{tab:s} (Appendix~\ref{app:ci}) every cell.
+With four GPUs and 24 GPU experts, where the CPU step is the longer branch at every batch size, early reduction
+shortened the token at batch size 1 by \ESFourLowOneEarlyMed\% on the first host and \EXFourLowOneEarlyMed\% on the
+second, in \ESFourLowOneEarlyPos{} and \EXFourLowOneEarlyPos{} of six rounds (95\% intervals of the mean
+$\pm$\ESFourLowOneEarlyCi{} and $\pm$\EXFourLowOneEarlyCi{} points), and the step with 2 and 4 requests outside the
+CPU step by \ESFourLowTwoEarlyRestPctRMed{} and \ESFourLowFourEarlyRestPctRMed\% and by \EXFourLowTwoEarlyRestPctRMed{}
+and \EXFourLowFourEarlyRestPctRMed\%.
+At batch size 1 it saved \ESFourLowOneEarlyRestMed{} and \EXFourLowOneEarlyRestMed\us{} per MoE layer outside the CPU
+step, where removing the MoE all-reduce saved \ESFourLowOneArCostMed{} and \EXFourLowOneArCostMed\us: in the
+\ESFourLowOneRecoverPairN{} rounds per host that ran both, early reduction recovered
+\ESFourLowOneRecoverPairMin--\ESFourLowOneRecoverPairMax\% and \EXFourLowOneRecoverPairMin--\EXFourLowOneRecoverPairMax\%
+of the all-reduce's cost (medians \ESFourLowOneRecoverPairMed\% and \EXFourLowOneRecoverPairMed\%), taking it off the
+critical path together with today's read of the CPU output, which the arm without the all-reduce still pays.
+With 4 requests it recovered \ESFourLowFourRecoverPairMed\% and \EXFourLowFourRecoverPairMed\%, and with 16
+\EXFourLowSixteenRecoverPairMed\% on the second host and nothing on the first (\ESFourLowSixteenRecoverPairMed\%),
+because the proxy's writes of the CPU output into four GPUs ($t_o$) grow with the tokens (Section~\ref{sec:scale}),
+from \ESFourLowOneEarlyPushUs{} to \ESFourLowSixteenEarlyPushUs\us{} per layer on the first host and from
+\EXFourLowOneEarlyPushUs{} to \EXFourLowSixteenEarlyPushUs\us{} on the second, against an all-reduce of
+\ESFourLowSixteenArCostMed{} and \EXFourLowSixteenArCostMed\us{} with 16; there the adaptive switch takes today's order.
+With 96 GPU experts, where the CPU step is shorter, early reduction shortened the token by \ESFourHighOneEarlyMed{} and
+\EXFourHighOneEarlyMed\% on the two hosts, and on two GPUs, whose all-reduce is shorter, by \ESTwoOneEarlyMed{} and
+\EXTwoOneEarlyMed\% (Appendix~\ref{app:e2edet}).
+
+\paragraph{A model that needs the CPU.}
+Session Q serves Qwen3-235B-A22B-Instruct-2507~\cite{qwen3} in FP8 (128$\times$128 blocks; 94 MoE layers of 128
+experts, hidden size 4096; 236\,GB) on four GPUs of the second host, which cannot hold it: 24 of each layer's experts,
+the emulated split's 19\%, are on the GPUs, and the other 104 run in kt-kernel's FP8 method.
+Today's order, early reduction and the arm without the all-reduce take the six orders of the three arms over six
+rounds after a discarded warm launch, so that all three are balanced (Table~\ref{tab:b} in
+Appendix~\ref{app:e2edet}).
+In sessions Q and R the requests' short prefills also take the hand-off, and a window of 128 decode steps can hold
+one: at batch size 1 the CPU step is the median of the windows without one, while at 2 and 4 requests every window
+holds one in every arm, which makes the CPU step there about 2--3\% longer than a decode step's.
+At batch size 1 the CPU step took \BigOneTodayCpu\us{} per layer, \BigOneCpuSharePct\% of today's \BigOneTodayMs\ms{}
+per token (\EXFourLowOneTodayCpu\us{} for Qwen3-30B-A3B on this host).
+Early reduction shortened the token by \BigOneEarlyMed\% (in \BigOneEarlyPos{} of six rounds) and saved
+\BigOneEarlyRestMed\us{} per MoE layer outside the CPU step (\BigOneEarlyRestPctRMed\% of the step), against an
+all-reduce that cost \BigOneArCostMed\us{} per layer; that it recovered \BigOneRecoverPairMed\% in the median
+(\BigOneRecoverPairMin--\BigOneRecoverPairMax\% over the rounds), more than the whole cost, shows that the arm without
+the all-reduce, which routes differently, only estimates that cost; session R measures it with a fixed routing.
+With 2, 4, 8 and 16 requests the step was \BigTwoEarlyRestPctRMed, \BigFourEarlyRestPctRMed, \BigEightEarlyRestPctRMed{}
+and \BigSixteenEarlyRestPctRMed\% shorter outside the CPU step, as the proxy's writes grew from \BigOneEarlyPushUs{} to
+\BigSixteenEarlyPushUs\us{} per layer, against \EXFourLowOneEarlyPushUs{} to \EXFourLowSixteenEarlyPushUs\us{} for
+Qwen3-30B-A3B, whose hidden size is half as large; the clocks are in Appendix~\ref{app:e2edet}.
+
+\input{tab_r.tex}
+
+\paragraph{The routing fixed, with 40 GPU experts.}
+Session R addresses two caveats of sessions S, X and Q, an emulated or small split and a routing that differs between
+arms.
+It serves the same model on the same four GPUs with \RepGpuExperts{} of each layer's 128 experts on the GPUs, which
+leaves a key--value cache of 58,368 tokens per GPU at a static memory fraction of 0.9 (each further expert per layer
+takes about 0.44\,GB of it per GPU); that holds fewer tokens than 16 requests of the full 8,192-token context, so a
+deployment might keep fewer experts on the GPUs, and sessions Q and R, with 24 and 40, bracket that choice.
+In every arm the router's expert choices are replaced by recorded ones.
+An eager launch of today's order with 16 concurrent requests recorded, for every MoE layer, the choices of the first
+1,024 tokens of its forwards of at most 64 tokens, almost all of them decode steps, stored step by step and within a
+step by request; in every launch of the session the token at position $p$ of a request whose prompt hashes to $h$
+then takes row $(p+h)\bmod 1024$ of its layer's table, computed inside the recorded graph.
+Every arm, the one without the all-reduce included, thus computes the same experts for the same token at every batch
+size, whatever the order in which the requests joined the batch, so the whole step compares.
+A request's consecutive tokens take rows recorded for different requests, so they share fewer experts than the
+model's would, and the outputs are no longer the model's, which the timing does not depend on.
+The replay costs one gather per forward and one per layer: on two GPUs of the first host with Qwen3-30B-A3B and a table recorded the
+same way, today's order took \RepSmokeQMs\ms{} per token with it in one launch, against \RepSmokeSMs\ms{} in session S.
+Today's order, early reduction, the adaptive switch with a threshold of 8 and the arm without the all-reduce ran four
+rounds of a Williams square after a discarded warm launch, so that every arm is in every position once and follows
+every other arm once (Table~\ref{tab:r}); no other process held a GPU during any measured window.
+
+At batch size 1 early reduction shortened the token by \RepOneEarlyMed\% in every round
+(\RepOneEarlyMin--\RepOneEarlyMax\%), \RepOneEarlyUsMed\us{} per MoE layer, against an all-reduce that cost
+\RepOneArCostWholeMed\us{} per layer, of which it recovered \RepOneRecoverPairWholeMed\%
+(\RepOneRecoverPairWholeMin--\RepOneRecoverPairWholeMax\%).
+The \RepOneUnrecoveredUs\us{} per layer it does not recover is close to $t_o-t_d$, the proxy's writes of the CPU
+output into the four GPUs (\RepOneEarlyPushUs\us) less today's read, small for one token, as the model predicts
+(Section~\ref{sec:model}).
+With 2, 4, 8 and 16 requests it shortened the step by \RepTwoEarlyMed, \RepFourEarlyMed, \RepEightEarlyMed{} and
+\RepSixteenEarlyMed\%, recovering \RepTwoRecoverPairWholeMed, \RepFourRecoverPairWholeMed,
+\RepEightRecoverPairWholeMed{} and \RepSixteenRecoverPairWholeMed\% of the all-reduce's cost, as the proxy's writes
+grow with the tokens (\RepTwoEarlyPushUs{} and \RepSixteenEarlyPushUs\us{} per layer with 2 and 16 requests); outside
+the CPU step it saved \RepTwoEarlyRestPctRMed, \RepFourEarlyRestPctRMed, \RepEightEarlyRestPctRMed{} and
+\RepSixteenEarlyRestPctRMed\%, as much as on the whole step.
+The switch, which up to 8 tokens runs early reduction's code, gained \RepOneAdaptMed, \RepTwoAdaptMed,
+\RepFourAdaptMed{} and \RepEightAdaptMed\% up to 8 requests, and \RepSixteenAdaptMed\% with 16, where it takes today's
+order.
+Every arm's CPU step was within \RepCpuDiffMax\us{} per layer of today's in the median at every batch size, and early
+reduction's within \RepOneEarlyCpuAbsMax\us{} at batch size 1 in every round.
+The CPU step at batch size 1 took \RepOneTodayCpu\us{} per layer, \RepOneCpuVsBig\% less than with 24 GPU experts, and
+\RepOneCpuSharePct\% of today's \RepOneTodayMs\ms{} per token.
+A first run of the session, whose replay took a token's row from its index in the batch and so fixed the experts
+only at batch size 1, gave \RepPrevOneEarlyMed\% there, recovering \RepPrevOneRecoverMed\% (\RepPrevRounds{} rounds).
+
+\paragraph{The adaptive switch.}
+Above its threshold the adaptive switch takes today's order, chosen when each batch size's graph is captured, and was
+within the A/A variation of today's order outside the CPU step (Appendix~\ref{app:e2edet}).
+Its threshold of 4 tokens, the largest sampled size at which early reduction saved in every microbenchmark condition,
+was too low end to end: with 8 requests early reduction saved \ESEightRestMin--\ESEightRestMax\% and
+\EXEightRestMin--\EXEightRestMax\% outside the CPU step, and the model's terms put the crossover near \ThrCrossLong{}
+tokens.
+With a threshold of 8, in \XEightRoundsWord{} further rounds on each host (sessions S8 and X8), the switch kept
+\SEightEightAdaptRestMed\% and \XEightEightAdaptRestMed\% with 8 requests, in every round, and with 16 fell back at
+\SEightSixteenAdaptRestMed\% and \XEightSixteenAdaptRestMed\% against early reduction's \SEightSixteenEarlyRestMed\% and
+\XEightSixteenEarlyRestMed\%.
+Two micro-batches of half the requests would be at best up to \ESPipeTwoMax\% and \EXPipeTwoMax\% shorter than today's
+step at 2 requests, against early reduction's \SAllTwoEarlyMin--\SAllTwoEarlyMax\%, and cannot split batch size 1
+(Appendix~\ref{app:e2edet}).
+
+\input{tab_v.tex}
+
+\paragraph{Serving and accuracy.}
+Session V, on four GPUs of the second host with 24 GPU experts, ran today's order, early reduction and the adaptive
+switch (threshold 4) in \VRoundsWord{} rounds of a Latin square.
+Each launch served 48 requests of 1024 to 2048 random input tokens and 128 output tokens at 0.5 and at 2 requests per
+second, then ran GSM8K~\cite{gsm8k} (200 problems, sgl-eval 0.1.3, temperature 0.7, top-p 0.8, top-k 20, thinking
+off; Appendix~\ref{app:e2edet}), with the round's number as the seed (Table~\ref{tab:v}); differences are paired by
+round and positive when an arm is faster.
+At 0.5 requests per second, about \VLowInflight{} requests in flight, early reduction shortened the median
+inter-token latency by \VLowItlEarlyDiffMed\% (\VLowItlEarlyDiffMin{} to \VLowItlEarlyDiffMax\% over the rounds) and
+the median time per output token by \VLowTpotEarlyDiffMed\% (\VLowTpotEarlyDiffMin{} to \VLowTpotEarlyDiffMax\%), close
+to session X's batch-1 gain (\EXFourLowOneEarlyMed\%); the adaptive switch by \VLowItlAdaptDiffMed{} and
+\VLowTpotAdaptDiffMed\%.
+These prompts are prefilled through today's order in every arm; the time to first token changed by
+\VLowTtftEarlyDiffMin{} to \VLowTtftEarlyDiffMax\%.
+The tail did not follow the median: the 99th percentile of the inter-token latency, about \VLowItlPToday\ms{}, far
+above the median, perhaps from decode steps waiting behind another request's prefill (we did not measure that), was
+longer with early reduction in every round (\VLowItlPEarlyDiffMin{} to \VLowItlPEarlyDiffMax\%), and we have not found
+why.
+GSM8K scored \VAccEarly\% with early reduction, \VAccAdapt\% with the adaptive switch and \VAccToday\% with today's
+order, means of \VRoundsWord{} runs (one run's standard error is about \VAccSe{} points, so these runs resolve
+differences of about 3 points or more); its output throughput with 16 concurrent requests changed by
+\VGsmTputEarlyDiffMin{} to \VGsmTputEarlyDiffMax\% and by \VGsmTputAdaptDiffMin{} to \VGsmTputAdaptDiffMax\%.
+
+\section{Related work}
+\label{sec:related}
+
+\paragraph{Hybrid CPU--GPU MoE.}
+Table~\ref{tab:related} places early reduction among the hybrid systems by where the CPU's term joins the sum over
+GPUs.
+FlexGen~\cite{flexgen} offloads weights and the key--value cache to host memory on one GPU; Fiddler~\cite{fiddler},
+KTransformers~\cite{ktransformers}, HybriMoE~\cite{hybrimoe} and others compute experts on the CPU, and
+Ostinato~\cite{ostinato} and our earlier work~\cite{gioffload} hand them over from GPU kernels.
+Ostinato and llama.cpp~\cite{llamacpp} split the layers across GPUs, so there is no TP reduction to reorder (we have
+not examined llama.cpp's row split, in which tensor overrides keep the experts on the CPU).
+AdaOffload~\cite{adaoffload} uses heterogeneous TP across GPUs and NUMA nodes and adds each node's CPU partials on a
+GPU before the all-reduce; Alcor~\cite{alcor} offloads hot expert branches in expert-parallel serving and merges the
+CPU results after the EP combine, our ordering applied to expert parallelism.
+Deferring the CPU term to a later collective, as KTransformers' expert deferral~\cite{ktransformers} does for some
+experts, needs no delivery but changes the model's function, since the next layer's attention reads a residual
+without those experts; early reduction computes every layer's sum, only rounded in a different order.
+MoE-Infinity~\cite{moeinfinity}, Pre-gated MoE~\cite{pregated}, ProMoE~\cite{promoe} and expert caches with
+offloading~\cite{eliseev} compute host-resident experts on the GPU, as ZeRO-Inference in DeepSpeed-Inference~\cite{dsinference}
+streams a dense model's weights, so their sum has no CPU term; other systems target consumer GPUs~\cite{cloudslo,cascadia} or
+fine-tuning~\cite{ktfinetune}, HeteGen~\cite{hetegen}, FastDecode~\cite{fastdecode}, NEO~\cite{neo} and
+PowerInfer~\cite{powerinfer} split dense models' work between the CPU and one GPU, and MoE-Lightning~\cite{moelightning}
+and Klotski~\cite{klotski} pipeline CPU and GPU work over micro-batches for throughput.
+
+\paragraph{Overlapping collectives with computation.}
+CoCoNet~\cite{coconet}, decomposition-based overlap~\cite{wangdecomp}, T3~\cite{t3}, Flux~\cite{flux} and PyTorch's
+asynchronous TP~\cite{asynctp} split or fuse computation around TP collectives so that they overlap dependent GPU
+work; Ladder Residual~\cite{ladder} and Kraken~\cite{kraken} change the model to overlap a layer's all-reduce with the
+next block, and MoE frameworks overlap the shared experts' computation with the token dispatch's communication.
+FasterMoE~\cite{fastermoe}, Tutel~\cite{tutel}, Lancet~\cite{lancet}, Comet~\cite{comet} and Centauri~\cite{centauri}
+overlap expert or collective communication with computation in training and inference, TokenWeave~\cite{tokenweave}
+overlaps one part of a batch's TP communication with the other's computation, and Triton-distributed~\cite{tritondist}
+fuses communication into kernels; all of them overlap with GPU work, while in the hybrid layer the GPUs are idle and
+early reduction overlaps the collective with the CPU's work, keeping both the model and the collective.
+Partial collectives in training~\cite{eagersgd,prague} reduce the contributions that have arrived and let late ones
+follow; early reduction does the same with a term known to arrive last.
+
+\paragraph{Host-staged reductions and device memory from the host.}
+BytePS~\cite{byteps} and HFReduce~\cite{fireflyer} sum gradients on CPUs, and llama.cpp has a host-staged two-GPU
+all-reduce; ThunderEP~\cite{thunderep} kept GPU reduction because a CPU reduction competed with DMA traffic for host
+memory bandwidth, while our host reduction hides only behind a CPU step that is on the critical path anyway.
+SM-free collectives~\cite{zerosm}, NVSHMEM~\cite{nvshmem} and MSCCL++~\cite{mscclpp} drive some GPU communication from
+host proxy threads; GDRCopy~\cite{gdrcopy}, which NCCL's proxy can use for its flags, maps GPU memory for CPU stores
+within one process, and our host side does
+so across processes; BaM~\cite{bam}, EMOGI~\cite{emogi} and DeepEP~\cite{deepep} have GPU threads read host memory or
+wait on flags that peers write, and CUDA's stream memory operations~\cite{cudamemops} wait on such a word without a
+kernel, which we have not tried.
+
+\paragraph{Portability.}
+Early reduction needs a host thread that can store into every rank's device memory, a GPU-side wait on a word, and
+the framework's all-reduce.
+Where every rank's process can register one shared host segment, as CUDA's host registration allows, a pull
+(Section~\ref{sec:scale}) needs neither the stores into GPU memory nor the helpers and may be the better delivery; on CUDA
+the proxy could map each rank's buffer through CUDA's IPC and GDRCopy, and the wait could be recorded into the CUDA
+graph, with assumption~\ref{asm:stale} to be checked there; the costs, $t_o$ and $t_d$ in particular, would differ.
+
+\paragraph{Core-efficient waiting.}
+Shenango~\cite{shenango} and Caladan~\cite{caladan} reallocate cores among spinning threads at microsecond
+granularity; our helpers keep their cores but sleep until a predicted end of the CPU step, as in competitive
+spin-then-block waiting~\cite{karlinspin}, and claim GPUs from both ends as work-stealing deques do~\cite{cilk5}.
+
+\section{Limitations}
+\label{sec:limits}
+
+\paragraph{Scope.}
+We measured two models of one family, Qwen3-30B-A3B in BF16 on two hosts and Qwen3-235B-A22B in FP8 on the second;
+the microbenchmark's scaling to six GPUs ran on the first host, and end to end we ran two and four GPUs, since
+Qwen3-235B-A22B's FP8 checkpoint runs with neither eight-way TP (its blocks of 128 need the per-GPU MoE intermediate
+size, 1536 divided by the TP degree, to be a multiple of 128) nor six-way TP (its 64 attention heads); we did not
+run its BF16 checkpoint, or Qwen3-30B-A3B with eight-way TP.
+On four GPUs Qwen3-30B-A3B would fit without the CPU, so those configurations emulate a larger model's split.
+We ran at most 16 concurrent requests, while SGLang takes the hand-off for up to 64 tokens, one request mix when
+serving, and \VRoundsWord{} runs of 200 GSM8K problems per arm.
+
+\paragraph{Design choices left open.}
+A threshold of 8 kept early reduction's gain in sessions S8, X8 and R and is the release's default, but we did not
+try 16 (the interpolated crossover is near \ThrCrossLong{} tokens); above it the switch still pays about 1\us{} per
+layer for the counter kernel.
+The switch is implemented for the proxy alone; the helpers ran end to end only in earlier sessions, where they did
+not shorten the step with 16 requests (Appendix~\ref{app:earlier}), and a wrong prediction of the CPU step's end
+costs them time but not correctness.
+We built neither a pull end to end nor the GPU-side broadcast.
+Without a graph early reduction gains little and can be slower; SGLang runs short prefills that way.
+The saving per layer is bounded by $t_a+t_d-t_o$ while the CPU step grows with the batch, so the relative gain
+shrinks with the batch, and the attention all-reduce remains.
+
+\paragraph{Measurement.}
+Neither host fixed its clocks; we logged them in every window.
+The other ranks' scheduler threads were not pinned and can share a physical core with a CPU-expert thread, and the
+microbenchmark's CPU experts are a timed spin, so it shows the communication but not interference with them.
+In sessions S, X and Q the routing is the model's own, so we count only the time outside the CPU step; session R
+replays recorded expert choices, so its outputs are not the model's, and it covers one model, split and host.
+In sessions S and X the arm without the all-reduce is not balanced in position within a round.
+A wait that runs out of polls proceeds with stale data in our prototype, and the host-side waits give up after 10\,s
+with a zero pre-sum; in sessions S, S8, X, X8, V, Q and R no host-side wait timed out and the proxy counted no errors,
+nor did any GPU wait in session Y, but a deployment should fail stop, with an error flag that the host checks every
+step.
+
+\paragraph{Effects we have not explained.}
+The proxy's longer writes for 16 tokens after long CPU steps and after the 16-byte dispatch kernel (so that end to end
+we take $t_o$ from the proxy's statistics); the first host's CPU step, which barely shortened with 96 GPU experts; the
+proxy core's clock at batch size 1, low or high by launch in every arm; and, serving at 0.5 requests per second, the
+threefold time to first token and the longer tail of the inter-token latency with early reduction.
+
+\section{Conclusion}
+
+In tensor-parallel hybrid MoE inference, the all-reduce of the GPU partials does not have to wait for the CPU
+experts.
+Reducing the GPU terms first and delivering the CPU output into every GPU takes the MoE all-reduce off the critical
+path of a layer whose CPU step is the longer branch, while the decode step still records into one device graph; a
+critical-path model with terms measured in the same sessions accounts for the saving on two to six GPUs to within a
+few microseconds per layer.
+The saving is bounded by the all-reduce and today's read of the CPU output, less the host's writes into every GPU,
+which grow with the tokens; sleeping helper threads share those writes for a fraction of a core each, while a
+broadcast between the GPUs saves nothing and a pull, in our prototype, is slower.
+Serving Qwen3-235B-A22B in FP8 on four GPUs with recorded expert choices replayed in every arm, early reduction
+shortened the token at batch size 1 by \RepOneEarlyMed\% and took \RepOneRecoverPairWholeMed\% of the all-reduce's
+cost off the critical path; for Qwen3-30B-A3B on two hosts it saved \ESFourLowOneEarlyRestPctRMed\% and
+\EXFourLowOneEarlyRestPctRMed\% of the token outside the CPU step on four GPUs.
+With more requests the host's writes absorb the saving, and an adaptive switch at 8 tokens keeps the gain for few
+requests and today's order above; serving at 0.5 requests per second, early reduction shortened the median
+inter-token latency by \VLowItlEarlyDiffMed\% in each of \VRoundsWord{} rounds, while its 99th percentile was longer.
+
+\paragraph{Code availability.}
+The extension, the SGLang changes (which include the single-GPU GPU-initiated hand-off of~\cite{gioffload}, SGLang
+pull request 54308, whose mailbox module the earlier sessions A to G use), the measurement scripts, the table
+generators and the routing table of session R are available at
+\url{https://github.com/siju-samuel/sglang/tree/siju/xpu-kt-early-reduction}, together with the per-launch results,
+the proxy's statistics and the sampler's logs from which the generators compute every number, with local paths and
+host names removed, other processes that held a GPU reduced to the GPUs they held, and generated text replaced by
+its hash.
+
+\paragraph{Notices and disclaimers.}
+Performance varies by use, configuration and other factors; learn more at \url{https://www.intel.com/PerformanceIndex}.
+Performance results are based on testing as of the dates shown and may not reflect all publicly available updates;
+Table~\ref{tab:setup} gives the configuration.
+No product or component can be absolutely secure.
+Your costs and results may vary.
+Intel technologies may require enabled hardware, software or service activation.
+\copyright{} Intel Corporation.
+Intel, the Intel logo, Xeon and Arc are trademarks of Intel Corporation or its subsidiaries.
+Other names and brands may be claimed as the property of others.
+
+\bibliographystyle{plain}
+\bibliography{refs}
+
+\appendix
+\section{Configuration}
+\label{app:config}
+\raggedright
+
+\paragraph{Switches.}
+In SGLang, \code{SGLANG\_KT\_GPU\_INITIATED\_MAX\_TOKENS}=64 takes the GPU-initiated hand-off for every batch of
+up to 64 tokens (0, the default, keeps the host-orchestrated bridge); \code{SGLANG\_KT\_ENABLE\_TP\_JOIN} selects host
+reduction, and together with it \code{SGLANG\_KT\_USE\_EARLY\_ALL\_REDUCE} selects early reduction and
+\code{SGLANG\_KT\_USE\_TP\_JOIN\_HANDOFF} today's order through the extension (the control of session F and the
+baseline of sessions S and X), to which the test switch \code{SGLANG\_TEST\_KT\_CONCURRENT\_ALL\_REDUCE} adds
+session G's discarded all-reduce of a copy of the GPU partial during the CPU step and the test switch
+\code{SGLANG\_TEST\_KT\_SKIP\_MOE\_ALL\_REDUCE} removes the MoE all-reduce (wrong outputs; sessions S, X, Q and R);
+the test switch \code{SGLANG\_TEST\_KT\_RECORD\_ROUTING} writes the router's choices of the first
+\code{SGLANG\_TEST\_KT\_RECORD\_ROUTING\_ROWS} (1,024) tokens of forwards of up to 64 tokens to a file, and
+\code{SGLANG\_TEST\_KT\_REPLAY\_ROUTING} replays such a file, by the token's position and index in the batch (the
+first run of session R) or, with \code{SGLANG\_TEST\_KT\_REPLAY\_ROUTING\_BY\_REQUEST}=1, its position and a hash of
+its request's prompt (session R); SGLang's
+\code{--kt-max-deferred-experts-per-token} was unset (no deferral) in every run;
+\code{SGLANG\_KT\_EARLY\_ALL\_REDUCE\_MAX\_TOKENS} sets the adaptive switch's threshold (8 by default in the release; 0
+takes early reduction for every batch, which the early-reduction arm of every session used; 4 for the adaptive arm of
+sessions S, X and V, 8 in sessions S8, X8 and R);
+\code{SGLANG\_KT\_GPU\_INITIATED\_MAX\_POLLS} bounds the GPU's wait (4,000,000 polls by default, which our runs used).
+The extension reads \code{KT\_MC\_PROXY\_CPU} (one core per rank), \code{KT\_MC\_REDUCER\_CPU} (default: the proxy's
+core plus 2) and \code{KT\_MC\_KEEPWARM\_CPUS}; parallel delivery takes its helpers' cores from
+\code{KT\_MC\_WRITER\_CPUS} (none by default), \code{KT\_MC\_WRITER\_MODE}=\code{claim} (static owners otherwise),
+\code{KT\_MC\_WRITER\_WAIT} (\code{spin}, the default and what the spinning helpers use, \code{umwait},
+\code{arm} or \code{predict}, which the sleeping helpers use; \code{arm} and \code{predict} need \code{claim}), and
+\code{KT\_MC\_WRITER\_NAP\_US}, \code{KT\_MC\_WRITER\_MARGIN\_US}, \code{KT\_MC\_WRITER\_IDLE\_US} and
+\code{KT\_MC\_WRITER\_MIN\_TOKENS}, with defaults 20, 15, 1000 and 2.
+Its host threads poll without sleeping until they have been idle for \code{KT\_MC\_SPIN\_US} (2000 by default), and
+the keep-warm helpers pause \code{KT\_MC\_KEEPWARM\_PAUSE\_US} (1) after each 256 page reads; \code{KT\_MC\_STATS\_FILE}
+names the end-to-end statistics log.
+The ablations and controls use \code{KT\_MC\_PLAIN\_STORES}=1 (ordinary stores instead of non-temporal ones),
+\code{KT\_MC\_NO\_REDUCER}=1 (host reduction that sums after the CPU experts, without the reducer thread,
+Table~\ref{tab:ablate}) and \code{KT\_MC\_STANDIN\_TOUCH\_MB} (the
+size of the buffer that the stand-in's proxy core reads while it waits).
+
+\paragraph{Cores.}
+Socket 0 has cores 0--127 and socket 1 cores 128--255; SMT is on, and core $i$'s second thread is logical CPU $i+256$.
+We pin every host thread of ours to the first thread of a core and leave the second thread to the OS scheduler, which
+may run unpinned threads there, such as the other ranks' schedulers; the sampler does not record the second threads'
+load.
+In the microbenchmark the $k$-th rank on socket $s$ runs its main thread on core $B_s-20k$, with $B_0=100$ and
+$B_1=228$; relative to it, today's proxy runs on $+2$, host reduction's proxy and its peer threads on $+6$ and its
+reducer on $+8$, early reduction's proxy alone on $+14$ and the static owners' proxy on $+18$; the delivery
+variants of Section~\ref{sec:scale} take their proxy and helpers from cores 20--52, except the static owners on the
+GPUs' sockets, whose proxy runs on $+18$ and whose helpers on $+19$ of each other rank's main core.
+End to end, kt-kernel pins its 120 CPU expert threads itself; today's proxy runs on core 124; host
+reduction puts the ranks' proxies on 124 and 252 for two GPUs and on 124, 116, 252 and 244 for four, and its reducer
+on 126; early reduction and the control run only rank 0's proxy, on 124; the three delivery helpers of sessions D and E run on 125--127; the keep-warm helpers use cores
+120--123 and 248--251.
+On the second host (four NUMA nodes of 32 cores, 0--127, SMT on, second threads 128--255, left to the OS
+scheduler as on the first) kt-kernel's 96 threads run in four pools on cores
+0--23, 32--55, 64--87 and 96--119, rank~0's proxy on core 28 (the other ranks' on 60, 92 and 93, unused by early
+reduction and today's order), and the keep-warm helpers on 24--27 and 88--91.
+
+\paragraph{Environment.}
+kt-kernel runs with the fine task split of the single-GPU work~\cite{gioffload} (\code{KT\_DECODE\_N\_SPLIT}=64,
+\code{KT\_DECODE\_N\_SPLIT\_DOWN}=0) and BF16 weights (FP8 in sessions Q and R); the single-GPU hand-off runs with
+\code{KT\_XPU\_BRIDGE}=l0 and \code{KT\_HANDOFF\_SPIN\_US}=2000; the GPU runtime runs with
+\code{RenderCompressedBuffersEnabled}=0; and for more than one GPU, we preload oneCCL 2022.1.2, with which the all-reduce
+records into XPU graphs.
+The servers run with \code{--attention-backend intel\_xpu}, \code{--cuda-graph-backend-decode full},
+\code{--cuda-graph-bs-decode 1 2 4 8 16}, \code{--disable-prefill-cuda-graph}, \code{--context-length 8192},
+\code{--max-running-requests 16}, and \code{--kt-threadpool-count} 2 on the first host and 4 on the second; the release's
+\code{e2e/serve\_mc.sh} is the exact launch.
+
+\paragraph{Size.}
+The extension has about 1,680 lines of SYCL and C++, including its test kernels; the SGLang changes for more than one
+GPU add about 110 lines to the single-GPU integration, in its switches, the kt-kernel wrapper and Qwen3's MoE
+block, the control of session F about 20 more in the switches and the wrapper, and the adaptive switch and the
+switch without the MoE all-reduce about 30 more; the test-only recording and replay of the routing add about 140.
+The same tree also skips loading the CPU experts' weights onto the GPUs, which saves GPU memory but does not change
+the timed path; its Mixtral path for early reduction and a change to the breakable-graph backend's outputs are not
+used by any run here.
+A GPU wait gives up after \code{SGLANG\_KT\_GPU\_INITIATED\_MAX\_POLLS} polls, 4 million by default (about 6\,s).
+Session E's and F's build of the extension adds two statistics to the end-to-end log and leaves the 16-byte copies
+off (\code{KT\_MC\_VEC\_COPY} unset; 1 selects them in both kernels); the build of the checks that count the waits
+finding a later layer's word (Section~\ref{sec:scale}) and of the sessions that switch the copy kernels apart
+(Section~\ref{sec:micro}) adds that counter and the settings 2 (dispatch kernel only) and 3 (add only); session G
+ran that build, with the setting 1 in its 16-byte arms.
+The end-to-end build, which sessions S, S8, X, X8, V, Q, R and Y ran, extends the final build: it also copies in
+16-byte units in early reduction's add with the setting 1, and adds the adaptive switch's fallback: above the threshold the proxy writes only rank~0's completion word and
+rank~0's GPU adds the CPU output from host memory.
+The control's discarded all-reduce adds four lines to the switches and the wrapper.
+
+\paragraph{Builds.}\label{app:builds}
+The first end-to-end session (session~A, Appendix~\ref{app:earlier}) ran the first build, with one CPU-output buffer
+and a wait for exactly $s$.
+In Qwen3-MoE the attention all-reduce between two MoE layers orders the ranks, so rank~0 cannot start the next
+layer's CPU experts before rank~1 has added this layer's output.
+Session~B and the two-GPU accuracy runs used the two-GPU build, with two CPU-output buffers and a wait for at least
+$s$.
+The scaling sessions of Section~\ref{sec:scale} and session~C used builds for more GPUs, with static owners but
+without claimed helpers.
+Table~\ref{tab:cost} used the delivery build, and its one-token check the final build (Section~\ref{sec:scale}).
+The end-to-end sessions of Section~\ref{sec:e2e} used the end-to-end build.
+
+\paragraph{Protocol notes.}
+Session S also stopped six times between launches, for 1 to 53 minutes, to give the host to other jobs, and resumed
+twice with a discarded warm launch; two of its launches were run again, one at once and one at the end of the session.
+Session S8's warm launch was run twice before the first round.
+
+\section{Earlier end-to-end sessions}
+\label{app:earlier}
+
+\input{tab_sessions.tex}
+\input{tab_e2e.tex}
+\input{tab_batch.tex}
+\input{tab_vec.tex}
+
+Before sessions S and X we ran seven sessions on the Xeon 6980P host with earlier builds (Table~\ref{tab:sessions}).
+They cover what S and X do not, host reduction, one GPU and parallel delivery's helpers, but compare against the
+GPU-initiated hand-off with element-wise copies followed by the all-reduce, and their orders are not balanced
+except in session F.
+
+\paragraph{Batch size 1 (sessions A to C, Table~\ref{tab:e2e}).}
+On two GPUs early reduction took \EBEarlyMs{} against \EBGiarMs\ms{} per token with today's order (session B,
+\EBEarlyPct\% less), and \ECEarlyFourMs{} against \ECGiarFourMs\ms{} on four (session C, \ECEarlyFourPct\% less).
+Outside the CPU step it saved \EBEarlyRestUs\us{} per MoE layer on two GPUs and \ECEarlyFourRestUs\us{} on four, where
+the microbenchmark gives \ScSaveFourOneMin--\ScSaveFourOneMax\us{} for one token (Table~\ref{tab:scale}).
+Host reduction saved \EBJoinRestUs\us{} per layer outside the CPU step on two GPUs, as expected with a CPU step this
+long, and a second GPU shortened the token by \EATwoGpuPct\% against one (session A).
+
+\paragraph{Batches of 8 and 16 and helpers (sessions D to F, Table~\ref{tab:batch}).}
+Over the \EDEStepOneN{} rounds of these sessions early reduction shortened the whole step in every round at batch
+size 1 (\EDEStepOneMin--\EDEStepOneMax\%), in \EDEStepEightShorter{} with 8 requests (\EDEStepEightMin{} to
+\EDEStepEightMax\%) and in \EDEStepSixteenShorter{} with 16 (\EDEStepSixteenMin{} to \EDEStepSixteenMax\%); with 8
+requests it saved \ERestEightMin--\ERestEightMax\us{} per layer outside the CPU step, but its CPU step was a few
+microseconds longer.
+Three sleeping helpers took \EEEarlyHSixteenCards{} of the three other GPUs per layer with 16 requests (session E)
+and did not shorten the step measurably.
+Session F's control, today's order through the extension, produced today's greedy text and differed from today's
+path outside the CPU step by a median of \EFRestCtlEightMed{} and \EFRestCtlSixteenMed\us{} per layer with 8 and 16
+requests.
+
+\paragraph{Copy width (session G, Table~\ref{tab:vec}).}
+16-byte copies in the hand-off's kernels shortened today's order in every round, by
+\EGStepVecEightMin--\EGStepVecEightMax\% with 8 requests and \EGStepVecSixteenMin--\EGStepVecSixteenMax\% with 16,
+and by at most \EGStepVecOneMax\% at batch size 1; sessions S and X therefore use them in every arm.
+An extra all-reduce of the same size during the CPU step, whose result is discarded, changed the step by at most
+0.11\,ms and the CPU step by at most 4\us{} per layer, so the GPUs' all-reduce running beside the CPU experts does
+not slow them.
+Another job used two of the host's other GPUs and part of its second socket during early reduction's launches in
+that session, so we do not use its comparisons with early reduction.
+
+
+\section{End-to-end details}
+\label{app:e2edet}
+
+\input{tab_h.tex}
+\input{tab_b.tex}
+
+\paragraph{SGLang's default hand-off (session H).}
+SGLang's default host-orchestrated hand-off does not record into a full decode graph.
+In one launch per arm on the first host (Table~\ref{tab:h}) its decode step was \HRatioMin{} to \HRatioMax{} times as
+long as today's order through the join with 2 to 16 requests on two and four GPUs.
+At batch size 1 it took \HTwoHostMs{} and \HFourHostMs\ms{} per token, longer than its own step with 2 requests
+(\HTwoHostTwoMs{} and \HFourHostTwoMs\ms), against \HTwoTodayMs{} and \HFourTodayMs\ms{} for today's order; we have
+not investigated why.
+
+\paragraph{Exclusion rules and variation.}
+A sampler logs once a second the clocks of the expert cores, of rank~0's proxy core and of the uncore, which processes
+hold a GPU, and how busy the cores are that we do not use.
+A launch starts only when no other process holds a GPU, after waiting up to 30 minutes.
+A launch during which another process held a GPU for three samples or more is repeated at the end of the session, and
+the repeat takes its place in the analysis; session S, which ran second, counts these samples from the server's start
+and session X during the measured windows.
+The rules agree on both sessions: no sample of session X saw another GPU holder at all, and the three launches of
+session S repeated for another GPU holder had at least three such samples within their measured windows too.
+We also repeated the launches during which, as the process list showed, another user's job ran on the cores we use.
+This repeated \ESRepeatText{} in session S and \EXRepeatText{} in session X.
+Appendix~\ref{app:config} lists the sessions' pauses and relaunches.
+Up to 4 tokens the adaptive arm runs the same code as early reduction, so their difference there measures the
+variation between launches: \ESAaAbsMed\% in the median and at most \ESAaAbsMax\% over \ESAaN{} pairs on the first
+host, \EXAaAbsMed\% and \EXAaAbsMax\% over \EXAaN{} pairs on the second.
+Outside the CPU step, the part we count, they were \ESAaRestAbsMed\% in the median and at most \ESAaRestAbsMax\% on
+the first host and \EXAaRestAbsMed\% and \EXAaRestAbsMax\% on the second; the first host's largest comes from one pair,
+and without it the maximum is \ESAaRestAbsSecond\% (\ESAaRestAbsOverOne{} and \EXAaRestAbsOverOne{} pairs above 1\% on
+the two hosts).
+
+\paragraph{The adaptive switch.}
+Up to its threshold the adaptive switch runs early reduction's code; above it, it takes today's order, chosen when
+each batch size's graph is captured.
+Outside the CPU step its fallback with 8 and 16 requests on four GPUs was \ESAdaptFallRestMin{} to
+\ESAdaptFallRestMax\% against today's order on the first host and \EXAdaptFallRestMin{} to \EXAdaptFallRestMax\% on
+the second (Table~\ref{tab:s}), about 1\us{} per layer and within the A/A variation; a small kernel that bumps the
+hand-off's layer counter on every GPU in every MoE layer, which the fallback still runs and today's order does not,
+would account for it.
+Its whole step differed by more, \ESAdaptFallMin{} to \ESAdaptFallMax\% on the first host and \EXAdaptFallMin{} to
+\EXAdaptFallMax\% on the second, because its CPU step differed from today's, by \EXAdaptCpuLongMin{} to
+\EXAdaptCpuLongMax\us{} per layer longer on the second host; as for early reduction, we do not count that part.
+We chose the first threshold, 4 tokens, as the largest sampled size at which early reduction saved in every
+microbenchmark condition.
+Interpolating the model's terms of Table~\ref{tab:scale} for four GPUs, the saving $t_a+t_d-t_o$ is \ThrSaveFour\us{}
+per layer with 4 tokens and, with 16, \ThrSaveSixteen\us{} with the writes after 100\us{} CPU steps but
+\ThrSaveSixteenLong\us{} with those after 170\us{} steps (Table~\ref{tab:anom}), close to the end-to-end CPU step,
+which puts the crossover near \ThrCrossLong{} tokens.
+Sessions S8 and X8, on session S's GPUs and on session V's, each ran a Latin square of today's order, early reduction
+and the switch at 8 tokens after a discarded warm launch; with 8 requests the switch saved as much as early reduction
+(\SEightEightAdaptRestMed\% and \XEightEightAdaptRestMed\% outside the CPU step on the two hosts, against
+\SEightEightEarlyRestMed\% and \XEightEightEarlyRestMed\%).
+
+\paragraph{CPU-step differences.}
+Early reduction does not change the CPU's work, but its CPU step was not always as long as today's.
+On the second host, with four GPUs, 24 GPU experts and 16 requests, it was \EXFourLowSixteenEarlyCpuShortMin{} to
+\EXFourLowSixteenEarlyCpuShortMax\us{} per layer shorter in all six rounds, with the same core and uncore clocks, so
+that the step was \EXFourLowSixteenEarlyMed\% shorter although the saving outside the CPU step was
+\EXFourLowSixteenEarlyRestPctRMed\%; with 4 requests it was \EXFourLowFourEarlyCpuShortMed\us{} shorter in the median
+(\EXFourLowFourEarlyCpuShortPos{} of six rounds) and on two GPUs \EXTwoFourEarlyCpuShortMed\us{}
+(\EXTwoFourEarlyCpuShortPos{} of six); with 8 requests and with 96 GPU experts it was not.
+On the first host the differences went both ways: with 16 requests early reduction's CPU step was longer in the
+median, by \ESFourLowSixteenEarlyCpuLongMed\us{} per layer (shorter in \ESFourLowSixteenEarlyCpuShortPos{} of six
+rounds), and with 96 GPU experts and 2 or 4 requests it was \ESFourHighTwoEarlyCpuShortMed{} and
+\ESFourHighFourEarlyCpuShortMed\us{} shorter in all six.
+Four more launches with DRAM and PCIe counters, two per arm, reproduced the 16-request case (today's CPU step
+\DiagTodayCpuMin{} to \DiagTodayCpuMax\us{} per layer, early reduction's \DiagEarlyCpuMin{} to
+\DiagEarlyCpuMax\us) and showed both arms reading DRAM at the same rate while decoding (\DiagRdMin{} to
+\DiagRdMax\,GB/s), which suggests that today's longer CPU step moved more data rather than the same data more slowly.
+More distinct experts per step would do that, but the router's choices are not fixed per arm: the greedy outputs of
+the 16 requests differed between two launches of the same arm in \DiagWithinDiffMin{} or \DiagWithinDiffMax{} requests
+and between the arms in \DiagCrossDiffMin{} to \DiagCrossDiffMax.
+We have not identified the cause, so we count only the saving outside the CPU step as early reduction's gain (the
+``rest'' rows of Table~\ref{tab:s} and the dashed lines of Figure~\ref{fig:s}), as a share of today's whole step.
+A launch's CPU step per layer is the median over the proxy's windows of that batch size (the six of the batch-1
+phase, which include the two timed prompts, and three for each larger batch); taking their mean instead moves the
+median saving outside the CPU step by at most \RestMeanDiffOneMax{} points at batch size 1 and \RestMeanDiffMax{} in any
+of the \RestMeanCells{} cells.
+This is not a conservative choice in every cell, since the CPU-step difference goes both ways: on the first host with
+96 GPU experts at batch size 1 the whole step shortened by \ESFourHighOneEarlyMed\% and the rest by
+\ESFourHighOneEarlyRestPctRMed\%, and with 24 GPU experts and 16 requests by \ESFourLowSixteenEarlyMed{} and
+\ESFourLowSixteenEarlyRestPctRMed\%; Table~\ref{tab:s} gives both for every cell, and Table~\ref{tab:ci}
+(Appendix~\ref{app:ci}) their means with 95\% intervals, which are narrower for the rest in every cell.
+The same counters confirm the hand-off's design: while decoding, the GPUs read \DiagPciToday\,MB/s of host memory
+under today's order, rank~0's read of the CPU output, and \DiagPciEarly\,MB/s under early reduction.
+
+\paragraph{Micro-batches, bounded.}
+Two micro-batches of $b/2$ requests whose CPU steps overlap each other's GPU work would take at least
+$\max(2C_{b/2}, 2R_{b/2})$ per step, where $C_b$ is today's 48 CPU steps with $b$ requests and $R_b$ the rest of its
+step, against today's $C_b+R_b$; this ideal ignores the pipeline's dependencies between layers and needs a graph per
+micro-batch.
+With Table~\ref{tab:s}'s medians, at 2 requests it is up to \ESPipeTwoMax\% shorter than today's step on the first host
+and \EXPipeTwoMax\% on the second, against early reduction's measured \SAllTwoEarlyMin--\SAllTwoEarlyMax\% there; with 4 to 16 requests it is at most
+\ESPipeBigMax\% shorter on the first host, and on the second at most 4\% in \EXPipeBigSmallN{} of \EXPipeBigN{}
+configurations and batch sizes and up to \EXPipeBigMax\% in the others, as the CPU step grows less than linearly with
+the batch and two half-batch steps take longer than one.
+A pipeline could thus beat early reduction at 2 requests and on the second host's shorter CPU steps; it cannot split
+batch size 1, and where the CPU dominates it overlaps each micro-batch's all-reduce with the other's CPU step, so
+early reduction would add to it only where the GPU branch is the longer.
+We have not built it for the hybrid layer.
+
+\paragraph{Clocks.}
+The two arms' mean clocks over the measured windows differed by at most \ESClkKtDiffMax\,MHz on the expert cores
+and \ESClkUncDiffMax\,MHz in the uncore on the first host, and by \EXClkKtDiffMax{} and \EXClkUncDiffMax\,MHz on the
+second, in every configuration and batch size; the expert cores ran at about \ESFourLowOneTodayKtMhz{} and
+\EXFourLowOneTodayKtMhz\,MHz.
+The proxy's core, which polls and writes the CPU output, is not pinned to a clock either; its mean clock differed
+between the arms by up to \ESClkPxDiffMax{} and \EXClkPxDiffMax\,MHz, and the correlation of that difference with the
+saving outside the CPU step over all cells and rounds had Pearson coefficients of \ESPxCorr{} and \EXPxCorr{}
+(\ESPxCorrN{} and \EXPxCorrN{} pairs).
+Nor did the expert cores' clock difference go with the CPU-step difference (Pearson coefficients of \ESKtCorr{} and
+\EXKtCorr{} over \ESKtCorrN{} and \EXKtCorrN{} pairs), so the clocks do not explain the CPU-step differences.
+Today's CPU step varied between rounds by \ESCpuSpreadBigMin{} to \ESCpuSpreadBigMax\us{} per layer with 8 and 16
+requests on the first host and \EXCpuSpreadBigMin{} to \EXCpuSpreadBigMax\us{} on the second.
+In sessions Q and R the arms' mean clocks differed by at most \BigClkKtDiffMax{} and \RepClkKtDiffMax\,MHz on the
+expert cores and \BigClkUncDiffMax{} and \RepClkUncDiffMax\,MHz in the uncore.
+The proxy's core (the kernel's current-frequency reading) settled in each launch either low or high at batch size 1,
+from \PxOneMin{} to \PxOneMax\,MHz in the mean over both arms: below 2.2\,GHz in \BigPxLowEarly{} of
+\BigPxNEarly{} launches of early reduction and \BigPxLowToday{} of \BigPxNToday{} of today's order in session Q, and in
+\RepPxLowEarly{} of \RepPxNEarly{} and \RepPxLowToday{} of \RepPxNToday{} in session R, so that early reduction's
+mean reading less today's was \BigOnePxDiff\,MHz in session Q and \RepOnePxDiff\,MHz in session R; we have not found
+what sets it.
+
+\paragraph{Further configurations of sessions S and X.}
+With 96 GPU experts the CPU step is shorter: \ESFourHighOneTodayCpu{} and \EXFourHighOneTodayCpu\us{} per layer at
+batch size 1 on the two hosts, against \ESFourLowOneTodayCpu{} and \EXFourLowOneTodayCpu\us{} with 24.
+On the second host it halves; on the first it barely changes, for a reason we have not found
+(Section~\ref{sec:limits}).
+On the second host it is then short enough that the GPU branch may be as long, the in-between regime of
+Section~\ref{sec:model}, where the saving lies between $t_d$ and $t_a+t_d$; early reduction saved \EXFourHighOneEarlyRestMed\us{} per layer outside the
+CPU step there and shortened the token by \EXFourHighOneEarlyMed\% (\ESFourHighOneEarlyRestMed\us{} and
+\ESFourHighOneEarlyMed\% on the first host, where the CPU step is still the longer branch).
+We do not give the all-reduce's cost for this cell on the second host, since the other arm's routing changes the GPU
+branch as well.
+With 2 to 8 requests the step was \EXFourHighTwoEarlyMed, \EXFourHighFourEarlyMed{} and \EXFourHighEightEarlyMed\%
+shorter on the second host (\ESFourHighTwoEarlyMed, \ESFourHighFourEarlyMed{} and \ESFourHighEightEarlyMed\% on the
+first).
+On two GPUs, one per socket, whose all-reduce is shorter (\ScTaTwoOne{} against \ScTaFourOne\us{} for one token in the
+microbenchmark), the gain was \ESTwoOneEarlyMed{} and \EXTwoOneEarlyMed\% at batch size 1 and \ESTwoEightEarlyMed{}
+and \EXTwoEightEarlyMed\% with 8 requests.
+With 16 requests on four GPUs and 24 GPU experts the saving outside the CPU step is gone on the first host
+(\ESFourLowSixteenEarlyRestMed\us{} per layer) and small on the second (\EXFourLowSixteenEarlyRestMed\us), as the
+proxy's writes reach $t_a+t_d$; this is where the adaptive switch falls back to today's order.
+
+\paragraph{Serving: further results.}
+GSM8K ran with \code{sgl-eval run gsm8k --num-examples 200 --num-threads 16 --max-tokens 1024 --temperature 0.7
+--top-p 0.8 --chat-template-kwarg enable\_thinking=false}, top-k 20 coming from the model's generation config.
+Session V used GPUs 0 and 3 on one socket and 4 and 5 on the other (session X used 1, 3, 4 and 5), and the first
+round's launch of today's order was run again after the last round.
+At 2 requests per second, with about \VMidInflight{} requests in flight and more of them waiting behind other
+requests' prefills,
+early reduction shortened the median inter-token latency by \VMidItlEarlyDiffMed\% (\VMidItlEarlyDiffMin{} to
+\VMidItlEarlyDiffMax\%), but the time per output token changed by \VMidTpotEarlyDiffMin{} to
+\VMidTpotEarlyDiffMax\% and the time to first token by
+\VMidTtftEarlyDiffMin{} to \VMidTtftEarlyDiffMax\%, so these runs do not resolve a difference there.
+The 99th percentile of the inter-token latency changed by \VMidItlPEarlyDiffMin{} to \VMidItlPEarlyDiffMax\% with early
+reduction at this rate.
+The median time to first token was about three times longer at 0.5 than at 2 requests per second in every arm and
+round (\VLowTtftToday{} against \VMidTtftToday\ms{} for today's order); we have not found the cause, and idle-state
+effects in the prefill at the lower rate are one candidate.
+On two GPUs of the first host, with the two-GPU build of session B (Appendix~\ref{app:earlier}), the same evaluation
+scored \AccEarly\% with early reduction, \AccJoin\% with host reduction and \AccGiar\% with today's order; one run each
+on four GPUs with 24 GPU experts scored \AccSEarly\% with early reduction, \AccSAdapt\% with the adaptive switch and
+\AccSToday\% with today's order on the second host, with the end-to-end build on session X's GPUs, and
+\AccFourEarly\% and \AccFourGiar\% with early reduction and today's order on the first host in session D.
+
+\section{The main comparison in full}
+\label{app:ci}
+
+\input{tab_s.tex}
+
+\input{tab_ci.tex}
+
+Table~\ref{tab:ci} gives, for every cell of Table~\ref{tab:s}, the mean of early reduction's gain over the six rounds
+and the half-width of its 95\% $t$ interval, for the whole step and for the part outside the CPU step.
+
+\section{Further microbenchmark results}
+\label{app:micro2}
+
+\input{tab_cost.tex}
+\input{tab_alt.tex}
+
+\input{tab_ablate.tex}
+
+\paragraph{Design steps.}
+Table~\ref{tab:ablate} shows how the host reduction got to its final form and where early reduction stands.
+A first version with one proxy per rank, meeting in shared memory, crossed the socket boundary twice per layer and
+was slower than today's order (\AblPairedFifty{} against \AblTodayFifty\us{} at $t_c=50$\us).
+Letting rank 0's proxy sum the partials after the CPU experts puts the whole reduction behind them
+(\AblNoRedFifty\us); the reducer thread hides it (\AblJoinFifty\us).
+With no CPU step, the reducer thread is no faster (\AblJoinZero{} against \AblNoRedZero\us), and neither variant
+beats today's order (\AblTodayZero\us).
+Ordinary stores make the cross-socket copy \PlainCopyUs{} instead of \NtCopyUs\us; the difference is hidden behind
+a 50\us{} CPU step and exposed without one (\AblPlainZero{} against \AblJoinZero\us).
+Early reduction needs none of these steps and measures \AblEarlyZero{} and \AblEarlyFifty\us, against
+\AblTodayZero{} and \AblTodayFifty\us{} for today's order; at $t_c=50$\us{} host reduction is ahead of it
+(\AblJoinFifty\us).
+The table is one run with the device check of every layer on, except in the hand-off-only reference, so its rows
+compare with each other but not with Table~\ref{tab:grid}.
+An earlier session of the same configurations, with one CPU-output buffer, agreed with this one within
+\RepeatMaxPct\% for every row except the first design, which crosses the socket boundary twice and varied by
+\RepeatPairedPct\%.
+
+\input{tab_eager.tex}
+
+\paragraph{Eager execution and other collectives.}
+Without a graph the all-reduce costs more, and host reduction is \EagerWinMin--\EagerWinMax\% faster than today's
+order with the better of the two all-reduces SGLang uses on XPU (oneCCL and the symmetric-memory one-shot) in the grid's configurations where it hides its reduction
+(Table~\ref{tab:eager} shows 4 tokens).
+Without a graph early reduction helps only after long CPU steps or with 16 tokens.
+In the second session, with oneCCL in both, eager early reduction was \EagerCclSlowMin--\EagerCclSlowMax\us{} per
+layer slower than eager today's order in \EagerCclSlowN{} of the \NumCfg{} configurations, all with 1 or 4 tokens and a
+CPU step of at most 25\us, and \EagerCclFastMin--\EagerCclFastMax\us{} faster in the other \EagerCclFastN, among them
+every configuration with 16 tokens or a 100\us{} CPU step.
+With the symmetric-memory one-shot it takes \EagerEarlyZero\us{} per layer with no CPU step, against
+\EagerTodayZero\us{} for today's order with the better of the two (Table~\ref{tab:eager}); the same eager session
+also timed a third all-reduce that SGLang does not use on XPU, which we leave out.
+SGLang runs short prefills through this path eagerly; at the largest difference we measured, a 48-layer prefill
+would take \EagerCclPrefillMs\ms{} longer.
+Intel SHMEM~\cite{ishmem,ishmemsrc} reaches GPUs in the same host through the same IPC mappings, with GPU loads
+and stores, and uses its host proxy for other hosts; we found no mechanism in it that would replace the host's
+stores into every GPU.
+
+\begin{table}[t]\centering\footnotesize\setlength{\tabcolsep}{3pt}
+\caption{The hand-off's copies, element-wise against 16-byte, on two GPUs on one socket (recorded graphs, oneCCL,
+\us{} per layer, four sessions in ABBA order). Hand-off: the hand-off-only time minus the floor's and the stand-in's
+CPU step, with no CPU step and no GPU work. Other rows: 16 tokens and a 100\us{} CPU step; layers with 8192-column
+GPU work; saving over today's order, range over the GPU work; writes of $c$: the proxy's writes of the CPU output in
+early reduction ($t_o$ without the completion words), mean or range over the runs. Absolute times do not compare with
+Tables~\ref{tab:floor}--\ref{tab:eager}, whose two GPUs sit one per socket.}
+\label{tab:vc}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+ & element-wise & 16-byte\\
+\midrule
+hand-off, 1 token & \VcHandOneE & \VcHandOneV\\
+hand-off, 4 tokens & \VcHandFourE & \VcHandFourV\\
+hand-off, 16 tokens & \VcHandSixteenE & \VcHandSixteenV\\
+\addlinespace
+today's order, layer & \VcTodaySixteenE & \VcTodaySixteenV\\
+early reduction, layer & \VcEarlySixteenE & \VcEarlySixteenV\\
+early reduction's saving & \VcEarlySaveEMin--\VcEarlySaveEMax & \VcEarlySaveVMin--\VcEarlySaveVMax\\
+writes of $c$ & \VcWrSixteenE & \VcWrSixteenVMin--\VcWrSixteenVMax\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{The hand-off's copies.}
+The dispatch kernel copies $x$ into host memory, and today's add reads $c$ from it, one 2-byte element per
+work-item; moving 16 bytes per work-item in both kernels shortens the hand-off at every token count
+(Table~\ref{tab:vc}).
+With 16 tokens the element-wise hand-off costs about four times the all-reduce (\VcHandSixteenE{} against
+\ScTaTwoSixteen\us, Table~\ref{tab:scale}), so it, not the all-reduce, is the larger overhead at that size.
+With 16 tokens and a 100\us{} CPU step the 16-byte copies shorten the layer of the hand-off alone, today's order and
+early reduction by \VcSixteenGainMin--\VcSixteenGainMax\us, but early reduction's saving shrinks; for 1 and 4
+tokens it does not.
+The smaller saving goes with longer writes of $c$ by the proxy after the wider dispatch kernel, for a reason we have
+not found (Appendix~\ref{app:copies}).
+
+\begin{table}[t]\centering\footnotesize\setlength{\tabcolsep}{3pt}
+\caption{The proxy's writes of the CPU output for 16 tokens in early reduction with the proxy alone ($t_o$ without
+the completion words), \us{} per layer, mean over the GPU work and the repetitions (two-GPU 16-byte entry: range).
+Delivery: the sessions of Table~\ref{tab:cost} and Figure~\ref{fig:scale}; repeats: four more repetitions on the
+final build; copy width: four sessions that compare the copy widths, on four GPUs with the stand-in attention
+all-reduce and on two GPUs on one socket (Table~\ref{tab:vc}). $^{*}$Mean over both copy widths.}
+\label{tab:anom}
+\begin{tabular}{@{}rlrrr@{}}
+\toprule
+ & & \multicolumn{2}{c}{CPU 100\us} & CPU 170\us\\ \cmidrule(lr){3-4}\cmidrule(l){5-5}
+GPUs & sessions & element-wise & 16-byte & element-wise\\
+\midrule
+2 & delivery & \CoTwoWrSixteen & -- & \CoTwoWrSixteenLong\\
+2 & copy width & \VcWrSixteenE & \VcWrSixteenVMin--\VcWrSixteenVMax & --\\
+\addlinespace
+4 & delivery & \CoFourWrSixteen & -- & \CoFourWrSixteenLong\\
+4 & repeats & \CoRpFourWr & -- & \CoRpFourWrLong\\
+4 & copy width & \CoVqEWrSixteen & \CoVqVWrSixteen & \CoVqWrSixteenLong$^{*}$\\
+\addlinespace
+6 & delivery & \CoSixWrSixteen & -- & \CoSixWrSixteenLong\\
+6 & repeats & \CoRpSixWr & -- & \CoRpSixWrLong\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Host writes after longer CPU steps.}
+Table~\ref{tab:anom} gives the proxy's writes of the CPU output for 16 tokens under each condition we measured.
+After 170\us{} CPU steps, close to the end-to-end CPU step at batch size 1, they took up to \CoWrLongRatioMax{} times
+as long as after 100\us{} steps on four and six GPUs, but not for 4 tokens; on two GPUs they were slower only after
+the longest step of the two-GPU sweep, \CrossBehindCpu\us{} (Section~\ref{sec:micro}).
+With 16-byte copies in the hand-off's kernels they were slower already after 100\us{} steps, on two GPUs and on four,
+where they took as long as after 170\us{} steps; on two GPUs the wider dispatch kernel alone has this effect
+(Section~\ref{sec:micro}).
+Appendix~\ref{app:anomalies} gives the repetitions.
+For 16 tokens, early reduction with the proxy alone was then slower than today's order on four and six GPUs after
+170\us{} steps, and on four GPUs with 16-byte copies after 100\us{} steps as well.
+The helpers recover part of the loss: one sleeping helper per other GPU still saved time in every case, on six GPUs
+after 170\us{} steps \CoRpSixSleepALongMin{} to \CoSixSleepASixteenLongMax\us{} per layer over two sessions,
+against \CoSixSleepASixteenMin--\CoSixSleepASixteenMax\us{} after 100\us{} steps.
+
+\paragraph{Parallel delivery: the variants.}
+Fewer helpers save less, since the last GPU's writes then wait behind others (Table~\ref{tab:cost}).
+For one token the writes are short and claiming costs more than the helpers gain, so the build of
+Table~\ref{tab:cost}, the \emph{delivery build}, gives the helpers no GPU below two tokens, and the \emph{final build}
+also lets the proxy write there as it does alone: for one token claimed delivery in the final build was within
+\CoFinalOneAbsMax\us{} of the proxy alone, and from two tokens on it is the delivery build.
+Static owners on the proxy's socket save as much as claimed delivery but must spin, since an owner that wakes late
+delays its GPU; owners on their GPU's socket save less, since they read the CPU output from the proxy's cache across
+the socket boundary.
+Every checked layer result was correct and no wait timed out, also in runs without the stand-in that put GPUs a
+layer behind, as the cross-layer case of Section~\ref{sec:design} needs (Appendix~\ref{app:delivery}).
+
+\paragraph{Host cores while idle.}
+When the server is idle, every thread falls back to sleeping 2\,ms after its last work: the proxy in 100\us{} naps
+and, in the delivery and final builds, the claimed helpers in 1\,ms naps (static owners keep 20\us{} naps), so
+that early reduction with five sleeping helpers occupies
+\CoIdleSleepA{} cores while idle (\CoIdleOldSleepA{} with 20\us{} naps), against \CoIdleToday{} for today's order and
+\CoIdleJoin{} for host reduction.
+
+\paragraph{Host cores in detail.}
+A polling thread costs a core (Table~\ref{tab:cost}): today's order and early reduction by the proxy alone occupy one, host
+reduction \CoSixJoinCores{} on six GPUs, and five spinning helpers add five.
+Five sleeping helpers bring the total to \CoSixSleepACores{} cores with a 100\us{} CPU step (mean over 1, 4 and 16
+tokens; \CoSixSleepACoresSixteen{} for 16 tokens), \CoSixSleepHelperPct\%
+of a core each, and to \CoSixSleepACoresLong{} with a 170\us{} step (\CoSixSleepHelperLongPct\%), close to the
+end-to-end CPU step; with no CPU step their naps cost \CoSixSleepHelperNoCpuPct\% of a core each.
+For one token, where the final build gives them no GPU, they still wake for every CPU step, and the total is
+\CoFinalSleepAOneCores{} cores.
+On our host the CPU experts run on 120 of 256 cores (Section~\ref{sec:e2e}), so even the spinning designs leave
+most cores free; what the helpers cost is mostly cores that other work on the host could use.
+
+\paragraph{The simpler deliveries in detail.}
+Two simpler ways to get $c$ to every GPU after the early all-reduce need no host stores into GPU memory; session Y
+measures both against today's order and early reduction, with the proxy alone and with one sleeping helper per other
+GPU, on the first host's two, four and six GPUs with the end-to-end build and a stand-in attention all-reduce per layer
+(Table~\ref{tab:alt}).
+In the first, rank~0's GPU reads $c$ from host memory as today's add does, and a second all-reduce, the collective
+SGLang records into its graphs on XPU, broadcasts it.
+That puts a collective back after the CPU step: with the CPU step longer it saved \AltBcastSaveMin{} to
+\AltBcastSaveMax\us{} per layer against today's order, that is nothing, and with the GPU branch longer it was
+\AltBcastGpuLongMin--\AltBcastGpuLongMax\us{} slower, since its second all-reduce then adds to the GPUs' time.
+A dedicated broadcast would keep that structure, a wait and a hop between GPUs after the CPU step.
+In the second, a pull, every GPU waits for $c$ in host memory and reads it itself after the early all-reduce, so the
+host writes $c$ once whatever the number of GPUs.
+Our prototype lets a kernel read host memory only through the driver's host allocations, which belong to one
+process, so we emulate the pull: every rank runs its own stand-in CPU step, and its GPU reads $c$ from its own process's host memory
+with today's wait and add.
+Both arms passed the element-wise check of Section~\ref{sec:micro} on two GPUs, in graph and eager execution, and no
+GPU wait timed out in the session.
+That is a lower bound on a pull, since it leaves out getting $c$ from the CPU-expert process to the others; it beat
+early reduction with the proxy alone by \AltPullOverEarlyOneMin{} to \AltPullOverEarlyOneMax\us{} per layer for one token, and by
+\AltTwoSixteenPullOverEarly, \AltFourSixteenPullOverEarly{} and \AltSixSixteenPullOverEarly\us{} for 16 tokens on two,
+four and six GPUs, where the proxy's writes grow with both.
+Where every rank's process can map one host segment for its GPU's kernels, a pull may therefore be the better
+delivery for large batches.
+Here the missing step is a copy by a thread in each other rank's process, and on the CPU alone that copy, from the
+release of $c$ to the last copier's word, took \AltCopyOneMin--\AltCopyOneMax\us{} for one token and
+\AltCopySixteenMin--\AltCopySixteenMax\us{} for 16 (the cheaper of a cached and a non-temporal writer; one copier
+on the writer's socket took \AltCopySameSocketOne{} and \AltCopySameSocketSixteen\us), most of it moving the lines
+$c$ was just written to between cores and sockets.
+With that copy a pull beat the better of the two pushes in \AltPullCopyWinsHelp{} of the nine configurations; with 16
+tokens the sleeping helpers saved \AltFourSixteenHelpSave{} and \AltSixSixteenHelpSave\us{} per layer on four and six
+GPUs, close to the pull bound's \AltFourSixteenPullSave{} and \AltSixSixteenPullSave\us.
+In our prototype, then, the host's stores are the cheaper delivery, with the proxy alone at the batch sizes where early
+reduction gains end to end and with helpers for 16 tokens.
+A run without the stand-in attention all-reduce gave the same picture: the broadcast saved \AltNoAttnBcastSaveMin{} to
+\AltNoAttnBcastSaveMax\us{}, and the pull bound beat the proxy alone by \AltNoAttnPullOverEarlyOneMin--\AltNoAttnPullOverEarlyOneMax\us{}
+for one token.
+
+\section{Microbenchmark details}
+\label{app:micro}
+
+\input{tab_grid.tex}
+\input{tab_floor.tex}
+\input{tab_cross.tex}
+
+\paragraph{The crossover's 16-token anomaly.}
+With 16 tokens and the longest CPU step of the sweep of Figure~\ref{fig:cross}, \CrossBehindCpu\us, host reduction was
+\CrossBehindUs\us{} ahead of early reduction, in this session and in an earlier one.
+The proxy's statistics place the difference in early reduction's writes of the CPU output, which took
+\CrossBehindWriteUs\us{} at this point against \CrossNormWriteMin--\CrossNormWriteMax\us{} at every other point of
+the 16-token sweep, while host reduction's writes took \CrossJoinWriteUs\us; we have not identified the cause.
+
+\begin{table}[t]\centering\footnotesize\setlength{\tabcolsep}{3pt}
+\caption{The two kernels' copy widths switched apart: two GPUs on one socket, 16 tokens, 100\us{} CPU step,
+recorded graphs, oneCCL, \us{} per layer, eight sessions in mirrored order. Today's order: its layer, mean over the
+GPU work; writes of $c$: the proxy's writes of the CPU output in early reduction; saving: early reduction's over
+today's order, range over the GPU work.}
+\label{tab:vd}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+16-byte copies in & today's order & writes of $c$ & saving\\
+\midrule
+neither & \VdTodayE & \VdWrE & \VdSaveEMin--\VdSaveEMax\\
+dispatch kernel only & \VdTodayD & \VdWrD & \VdSaveDMin--\VdSaveDMax\\
+today's add only & \VdTodayA & \VdWrA & \VdSaveAMin--\VdSaveAMax\\
+both & \VdTodayV & \VdWrV & \VdSaveVMin--\VdSaveVMax\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{The hand-off's copies: sessions and kernels.}\label{app:copies}
+The 16-byte build of Table~\ref{tab:vc} is otherwise the final build.
+In its four sessions the same configuration differed between the two sessions of a build by a median of
+\VcRepMed\us{} and at most \VcRepMax\us.
+The 16-byte build passed \VcCheck{} checked layer results for 4 and 16 tokens, none wrong.
+Eight more sessions in mirrored order, with a build that switches the two kernels apart, place both effects in the
+dispatch kernel (Table~\ref{tab:vd}); the same configuration differed between the two sessions of a setting by a
+median of \VdRepMed\us{} and at most \VdRepMax\us.
+With 16-byte copies in the dispatch kernel alone, today's layer, the proxy's writes and early reduction's saving
+are as with both kernels; with them in today's add alone, they are as element-wise.
+Early reduction's add, which reads $c$ from device memory, stays element-wise, and the wider add of today's order
+leaves $t_d$ unchanged at this resolution: early reduction's smaller saving goes with the proxy's longer writes after
+the wider dispatch kernel.
+
+\paragraph{Claimed delivery in detail.}\label{app:delivery}
+After the CPU step the proxy publishes $s$ and claims GPUs in ascending order from GPU~0; helper $w$ claims downwards
+from GPU $R-1-w$, wrapping, and never GPU~0; a GPU goes to whichever thread first moves its claim word from $s-1$ to
+$s$, with a plain load and, if the GPU is still free, one compare-and-exchange.
+Before the next CPU step overwrites the CPU output in host memory, the proxy waits until every GPU of layer $s$ is
+written.
+A GPU that a helper has claimed waits for that helper, and concurrent writers slow each other
+(Section~\ref{sec:model}).
+A helper sleeps on a timer until a margin (15\us) before the CPU step's predicted end, from a moving average of its
+length that the proxy keeps, and then waits on the sequence word with \code{umwait}~\cite{intelsdm}, so it is busy
+only for the end of the CPU step, its share of the writes and its wake-ups.
+
+\paragraph{Parallel delivery: the stand-in.}
+Without an attention block, rank~0 runs ahead as soon as its own GPU has $c$, which the proxy writes first.
+And since the stand-in times its CPU step from the request, the proxy's wait for the helpers' writes of the previous
+layer falls inside the next stand-in step, where the real CPU experts would follow it.
+On six GPUs, with the first claimed build, one spinning helper then saved as much as five
+(\CoNoAttnSpinOneSixteenMin--\CoNoAttnSpinOneSixteenMax{} against
+\CoNoAttnSpinASixteenMin--\CoNoAttnSpinASixteenMax\us{} for 16 tokens).
+
+\paragraph{Parallel delivery: repetitions and cores.}
+The repetitions differed by a median of \CoRepMed\us{} per layer (90th percentile \CoRepPninety\us); the largest
+differences, up to \CoRepMax\us, are at 16 tokens with a 170\us{} CPU step.
+Every mode has its own proxy core on socket~0: cores 20--52 for the helper variants, 102 for today's order, 114 for
+the proxy alone and 118 for static owners on the GPUs' sockets.
+Differences between modes of about 1\us{} with 100\us{} steps, and up to \CoPlTodayLongMax\us{} with 170\us{} steps,
+may therefore include the core.
+Another session on the final build moved the proxy alone to core 20 and today's proxy to core 29, among the helper
+variants' cores.
+With a 100\us{} CPU step the proxy alone stayed within \CoPlSerialMax\us{} of its run on core 114 in the same session,
+and today's order within \CoPlTodayMax\us{} of its run on core 102 in another session for 16 tokens, while the proxy
+alone, on core 114 in both sessions, differed between them by up to \CoPlAnchorMax\us{} (\CoPlSerialLongMax,
+\CoPlTodayLongMax{} and \CoPlAnchorLongMax\us{} with a 170\us{} step).
+With a 100\us{} step the core accounts for about 1\us{} at most.
+
+\paragraph{Parallel delivery: checks.}
+With the checks of the scaling sessions and the attention stand-in, the delivery variants passed \CoCheckDeliv{}
+layer results on six GPUs for 4 tokens, the final build \CoCheckFinal{} with claimed delivery for one token, and,
+for 16 tokens, \CoCheckSixteen{} with today's order, the proxy alone and claimed delivery with spinning and sleeping
+helpers on all ranks (recorded graphs and eager execution, CPU steps of 0 and 50\us).
+The stand-in, like the attention block of Qwen3-MoE, keeps every GPU within a layer of rank~0, so these checks do
+not reach the cross-layer case of Section~\ref{sec:design}; it can arise only where no collective separates two MoE
+layers.
+Without the stand-in, where a GPU may still wait for layer $s$ when rank~0's proxy publishes $s+1$, the final build's
+claimed delivery, spinning and sleeping, and the proxy alone passed \CoCheckNoAttn{} layer results on four GPUs for
+4 and 16 tokens, in recorded graphs and eager execution with CPU steps of 0 and 50\us.
+Repeated on a build that counts the GPU waits that find a later layer's completion word, \CoAheadNoAttnSixteen{} of
+about \CoAheadWaits{} waits did for 16 tokens and \CoAheadNoAttnFour{} for 4 tokens without the stand-in
+(\CoAheadClaimed{} of them with claimed delivery), and none did with it.
+These checks therefore put GPUs a layer behind, as the cross-layer case needs; we did not record whether the two
+layers' writers differed.
+None was wrong and no wait timed out.
+
+\paragraph{Parallel delivery: claiming for one token.}
+The first claimed build fenced after each GPU's output and took a locked compare-and-exchange per GPU, which drains
+the write-combining buffers like a fence; for one token claimed delivery then saved up to \CoFenceOneLossMax\us{}
+per layer less than the proxy alone.
+One fence per thread did not remove the loss (up to \CoLockOneLossMax\us{} less, in the session of
+Table~\ref{tab:cost}), since the locked claims remained.
+The delivery build already kept the helpers out below two tokens but still claimed every GPU with a locked
+compare-and-exchange; the final build lets the proxy write there as it does alone, and its one-token result in
+Section~\ref{sec:scale} comes from a separate session.
+
+\paragraph{Host writes after 170\us{} steps.}\label{app:anomalies}
+Table~\ref{tab:cost} uses a 100\us{} CPU step; its sessions also ran 170\us{} steps, after which the proxy's writes
+for 4 tokens on six GPUs were unchanged (\CoSixWrFour\us).
+Early reduction with the proxy alone was \CoSixSerialSixteenLongLossMin--\CoSixSerialSixteenLongLossMax\us{} per layer
+slower than today's order for 16 tokens on six GPUs and \CoFourSerialSixteenLongLossMin--%
+\CoFourSerialSixteenLongLossMax\us{} on four, while one sleeping helper per other GPU saved
+\CoSixSleepASixteenLongMin--\CoSixSleepASixteenLongMax{} and \CoFourSleepASixteenLongMin--%
+\CoFourSleepASixteenLongMax\us.
+Four more repetitions on the final build, \CoRpSixRuns{} runs per GPU count over the two GPU work sizes, repeat the
+longer writes, with a larger effect on six GPUs (Table~\ref{tab:anom}).
+After 170\us{} steps early reduction with the proxy alone was slower than today's order in every run, by
+\CoRpSixSerialLongLossMin--\CoRpSixSerialLongLossMax{} on six GPUs and
+\CoRpFourSerialLongLossMin--\CoRpFourSerialLongLossMax\us{} on four, and one sleeping helper per other GPU saved
+\CoRpSixSleepALongMin--\CoRpSixSleepALongMax{} and \CoRpFourSleepALongMin--\CoRpFourSleepALongMax\us{} in every run.
+With 100\us{} steps the same runs saved \CoRpSixSerialMin--\CoRpSixSerialMax\us{} with the proxy alone and
+\CoRpSixSleepAMin--\CoRpSixSleepAMax\us{} with sleeping helpers on six GPUs, as in Table~\ref{tab:cost}.
+In these runs the helpers still took the five other GPUs (at least 4.99 per layer), but after the longer steps their
+writes took \CoRpSixHelpWrLong{} instead of \CoRpSixHelpWr\us{} from the end of the CPU step and the proxy's own
+share \CoRpSixWrSleepLong{} instead of \CoRpSixWrSleep\us: the longer writes reach every writer.
+On four GPUs the helpers also took every other GPU, and their writes took \CoRpFourHelpWrLong{} and
+\CoRpFourHelpWr\us{} and the proxy's share \CoRpFourWrSleepLong{} and \CoRpFourWrSleep\us.
+A stand-in in which the proxy's core also reads one byte of each 4\,KiB page of a 1\,GiB buffer while it waits left
+the writes unchanged (\CoStTouchWrSixteenLong{} against \CoStSpinWrSixteenLong\us{} with the plain stand-in, in one
+session), so an idle proxy core does not appear to explain them.
+At batch size 1 the writes are short; Section~\ref{sec:e2e} gives the end-to-end effect with 16 requests.
+
+\paragraph{Host writes with 16-byte copies.}
+Four sessions on four GPUs, two per socket, with the stand-in attention all-reduce and in ABBA order, repeat the
+16-token comparison with the 16-byte copies of Section~\ref{sec:micro}; the same configuration differed between the
+two sessions of one kernel width by a median of \CoVqRepMed\us{} and at most \CoVqRepMax\us.
+Today's order then takes \CoVqVTodaySixteen{} instead of \CoVqETodaySixteen\us{} per layer for 16 tokens with a
+100\us{} CPU step, and the proxy alone no longer saves: it is \CoVqVSerialSixteenLossMin--%
+\CoVqVSerialSixteenLossMax\us{} slower than today's order, against a saving of
+\CoVqESerialSixteenMin--\CoVqESerialSixteenMax\us{} with the element-wise kernels.
+One sleeping helper per other GPU still saves \CoVqVSleepASixteenMin--\CoVqVSleepASixteenMax\us{} (spinning,
+\CoVqVSpinASixteenMin--\CoVqVSpinASixteenMax), against \CoVqESleepASixteenMin--\CoVqESleepASixteenMax\us{}
+element-wise, and \CoVqVSleepASixteenLongMin--\CoVqVSleepASixteenLongMax{} against
+\CoVqESleepASixteenLongMin--\CoVqESleepASixteenLongMax\us{} after 170\us{} steps.
+For 4 tokens the proxy alone saves \CoVqVSerialFourMin--\CoVqVSerialFourMax\us{} with 16-byte copies and
+\CoVqESerialFourMin--\CoVqESerialFourMax\us{} element-wise.
+
+\end{document}

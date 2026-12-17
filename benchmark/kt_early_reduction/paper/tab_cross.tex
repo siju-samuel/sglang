@@ -1,0 +1,19 @@
+\begin{table}[t]\centering\small\setlength{\tabcolsep}{4pt}
+\caption{Sweep of Figure~\ref{fig:cross} for 1, 4 and 16 tokens (8192-column stand-in GPU work, \us; $t_g$: floor with it minus floor without it).
+Host reduction: its crossover with today's order, predicted ($t_g+t_r-t_a-t_d$, $t_d$ from Table~\ref{tab:model}) and measured (between the last swept CPU step at which the
+host reduction is slower than the better all-reduce and the first at which it is faster; linear interpolation in parentheses).
+Early: its gain over the
+better all-reduce, the smallest over the sweep and the range at $t_c\ge150$.}
+\label{tab:cross}
+\begin{tabular}{@{}rrrrrrr@{}}
+\toprule
+ & & & \multicolumn{2}{c}{host-reduction crossover} & \multicolumn{2}{c}{early}\\
+\cmidrule(lr){4-5}\cmidrule(l){6-7}
+tokens & $t_g$ & $t_r$ & predicted & measured & least & $t_c\ge150$\\
+\midrule
+1 & 79 & 11 & 81 & 75--90 (77) & 0.1 & 7.3--7.6\\
+4 & 79 & 25 & 93 & 90--100 (93) & 1.2 & 7.5--7.7\\
+16 & 85 & 67 & 136 & 125--150 (139) & 3.0 & 3.0--8.8\\
+\bottomrule
+\end{tabular}
+\end{table}
