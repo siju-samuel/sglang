@@ -40,6 +40,8 @@ This is a research prototype. It runs on Intel Arc Pro B60 GPUs with a two-socke
 The SGLang side of this branch adds the following, under `python/sglang/srt/`:
 - `environ.py`: the switches.
 - `layers/moe/kt_ep_wrapper.py`: the GPU-initiated hand-off, the TP join, early reduction and the control.
+- `model_executor/forward_batch_info.py`: at prefill, registers each request's prompt-hash offset for the routing
+  replay (`SGLANG_TEST_KT_REPLAY_ROUTING_BY_REQUEST`, test only).
 - `models/qwen3_moe.py`: skips the layer's all-reduce when the join has already reduced the output (the same
   change in `models/mixtral.py` was not used in the paper).
 - `layers/moe/fused_moe_triton/layer.py`: does not load the CPU experts' weights onto the GPUs (kt-kernel loads them
@@ -56,7 +58,10 @@ The SGLang side of this branch adds the following, under `python/sglang/srt/`:
 - **GPU-initiated hand-off** (today's path in session F, `TPJOIN=0`): the `kt_gi_mailbox` module and SGLang's
   `SGLANG_KT_GPU_INITIATED_*` path, as in SGLang pull request 54308.
 - **oneCCL 2022.1.2**, preloaded through `ONECCL_ROOT` for TP > 1, so that the all-reduce records into XPU graphs.
-- Qwen3-30B-A3B (BF16) as the model and the CPU experts' weight path.
+- Qwen3-30B-A3B (BF16) as the model and the CPU experts' weight path (sessions S, X, V, H, S8, X8 and the
+  microbenchmarks).
+- Qwen3-235B-A22B-Instruct-2507-FP8 (128x128 blocks) and kt-kernel's FP8 method for its CPU experts (sessions Q and
+  R).
 
 ## Build
 
@@ -80,7 +85,7 @@ SGLang (environment, `sglang.srt.environ.envs`):
 | `SGLANG_KT_EARLY_ALL_REDUCE_MAX_TOKENS` | With early reduction: batches above this many tokens take today's order, chosen when each batch size's graph is captured (the adaptive switch; default 8, which the end-to-end sessions support; 0: early reduction for every batch the path takes, as the paper's early-reduction arm `TPJOIN=2` sets). |
 | `SGLANG_TEST_KT_CONCURRENT_ALL_REDUCE` | Test only, with the control: also all-reduce a copy of the GPU partial during the CPU step and discard it. |
 | `SGLANG_TEST_KT_SKIP_MOE_ALL_REDUCE` | Test only, with the control: skip the MoE all-reduce (wrong outputs), to time it on the critical path. |
-| `SGLANG_TEST_KT_RECORD_ROUTING` | Test only (eager decode, TP rank 0): write the router's expert choices of the first `SGLANG_TEST_KT_RECORD_ROUTING_ROWS` (1024) decode tokens of every MoE layer to this file, a `[layers, rows, top-k]` int32 tensor. |
+| `SGLANG_TEST_KT_RECORD_ROUTING` | Test only (eager decode, TP rank 0): write the router's expert choices of the first `SGLANG_TEST_KT_RECORD_ROUTING_ROWS` (1024) tokens of forwards of up to 64 tokens (almost all decode steps) of every MoE layer to this file, a `[layers, rows, top-k]` int32 tensor. |
 | `SGLANG_TEST_KT_REPLAY_ROUTING` | Test only: replace the router's expert choices with that table's, row (position + 977 x token index) mod rows, so that every arm does the same expert work at batch size 1 (the first run of session R, TAG r1); the outputs are then not the model's. |
 | `SGLANG_TEST_KT_REPLAY_ROUTING_BY_REQUEST` | Test only, with the above: take row (position + a hash of the request's prompt) mod rows instead, so that a token's experts do not depend on the order of the requests in the batch and every arm does the same expert work at every batch size (session R, TAG r2). |
 
@@ -144,7 +149,9 @@ MC_DATA=$PWD python paper/make_numbers.py    # the paper's numbers from e2e/resu
 
 Every launch writes `e2e/results/TAG.json` and the join's statistics to `e2e/logs/stats_TAG.rank0`. The core
 placement in the scripts assumes two 128-core sockets: kt-kernel's 120 threads run on 0–59 and 128–187, the proxies
-on 124, 116, 252 and 244, and the keep-warm helpers on 120–123 and 248–251. Touch `STOP` to end a session before the
+on 124, 116, 252 and 244, and the keep-warm helpers on 120–123 and 248–251 (Xeon 6980P: sessions S, H, S8 and the
+microbenchmarks). The scripts of sessions X, V, X8, Q and R use the Xeon 8592+ layout given in each script's header
+(two 64-core sockets, four NUMA nodes). Touch `STOP` to end a session before the
 next launch.
 
 ### The paper's data
@@ -154,7 +161,8 @@ next launch.
 host sampler's logs (`e2e/logs`, `e2e_emr/logs`, `e2e_emr/diag`). Local paths and host names are replaced by `<local>`
 and `<host>`, the sampler's records of other processes that held a GPU keep only their render nodes, and the generated text
 in the result files is replaced by its hash (with the replayed routing, or without the all-reduce, the outputs are not
-the model's; the generators only compare them). Server and run logs are not included. To regenerate the paper's numbers and tables from it:
+the model's; the generators only compare them), except the diagnostic launches' generated token ids (`e2e_emr/diag`),
+which the generators compare. Server and run logs are not included. To regenerate the paper's numbers and tables from it:
 
 ```bash
 mkdir measurements && tar -C measurements -xJf data/measurements.tar.xz

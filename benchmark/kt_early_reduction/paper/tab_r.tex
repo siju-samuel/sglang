@@ -1,5 +1,5 @@
 \begin{table}[t]\centering\footnotesize\setlength{\tabcolsep}{3pt}
-\caption{End to end with the routing fixed: Qwen3-235B-A22B-Instruct-2507 in FP8 (session R, second host, four GPUs, 40 of 128 experts per layer on the GPUs) with one recorded table of the router's expert choices replayed in every arm, a request's row following its position and its prompt; four rounds of a Williams square. Today: today's order, ms per token (batch size 1) or per decode step; early, switch (threshold 8), no AR: whole-step saving over today's order, \%, median (rounds shorter); CPU: today's CPU step, \textmu s per layer, including at 2 and 4 requests one short prefill per window of 128 decode steps (Section~\ref{sec:e2e}); CPU diff.: early reduction's CPU step less today's, \textmu s per layer, median; AR: today minus the arm without the MoE all-reduce, \textmu s per layer; recovered: early reduction's saving as a share of that cost, median over the rounds.}
+\caption{End to end with the routing fixed: Qwen3-235B-A22B-Instruct-2507 in FP8 (session R, second host, four GPUs, 40 of 128 experts per layer on the GPUs) with one recorded table of the router's expert choices replayed in every arm, a request's row following its position and its prompt; four rounds of a Williams square. Today: today's order, ms per token (batch size 1) or per decode step; early, switch (threshold 8), no AR: whole-step saving over today's order, \%, median (rounds shorter); CPU: today's CPU step, \textmu s per layer, including at 4 requests one short prefill per window of 128 decode steps (Section~\ref{sec:e2e}); CPU diff.: early reduction's CPU step less today's, \textmu s per layer, median; AR: today minus the arm without the MoE all-reduce, \textmu s per layer; recovered: early reduction's saving as a share of that cost, median over the rounds; unrecovered: early reduction less the arm without the all-reduce outside the CPU step, the part of the all-reduce's cost it does not recover there, median over the rounds; writes: the proxy's writes of the CPU output into the four GPUs, \textmu s per layer.}
 \label{tab:r}
 \begin{tabular}{@{}lrrrrr@{}}
 \toprule
@@ -13,6 +13,8 @@ CPU, \textmu s & 291 & 514 & 918 & 1457 & 2182\\
 CPU diff., \textmu s & 0.4 & 1.6 & 0.8 & $-$1.0 & $-$2.1\\
 AR, \textmu s & 19.0 & 21.3 & 21.9 & 24.8 & 27.4\\
 recovered, \% & 92 & 77 & 72 & 53 & $-$14\\
+unrecovered, \textmu s & 1.6 & 2.6 & 6.5 & 13.5 & 31.1\\
+writes, \textmu s & 1.5 & 2.7 & 6.3 & 12.9 & 34.9\\
 \bottomrule
 \end{tabular}
 \end{table}

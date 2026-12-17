@@ -1113,7 +1113,8 @@ class Envs:
     # requests in the batch, and every arm does the same expert work at every batch size.
     SGLANG_TEST_KT_REPLAY_ROUTING_BY_REQUEST = EnvBool(False)
     # Test only (eager decode, TP rank 0): write the router's expert choices of the first
-    # SGLANG_TEST_KT_RECORD_ROUTING_ROWS decode tokens of every MoE layer to this file.
+    # SGLANG_TEST_KT_RECORD_ROUTING_ROWS tokens of forwards of up to 64 tokens (almost all decode
+    # steps) of every MoE layer to this file.
     SGLANG_TEST_KT_RECORD_ROUTING = EnvStr(None)
     SGLANG_TEST_KT_RECORD_ROUTING_ROWS = EnvInt(1024)
 

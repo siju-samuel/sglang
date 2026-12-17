@@ -72,8 +72,9 @@ if _rb and len(_rb) >= int(os.environ.get("B_MIN_ROUNDS", "6")):
              f"reduction, {N['BigRoundsWord']} rounds, entries as in Table~\\ref{{tab:s}} (94 MoE layers; rest: outside the "
              f"94 CPU steps). AR: today minus the arm without the MoE all-reduce, \\textmu s per layer outside the CPU step, "
              f"median of {len(_rz)} rounds; recovered: early reduction's saving outside the CPU step as a share of that "
-             r"cost, median over the paired rounds. The CPU step at 2 and 4 requests includes one short prefill per window "
-             r"of 128 decode steps (Section~\ref{sec:e2e}).}",
+             r"cost, median over the paired rounds. The CPU step at "
+             + " and ".join(str(b_) for b_ in SBS if S_PFMODES.get("b1", {}).get(SSL[b_].start) == "pre")
+             + r" requests includes one short prefill per window of 128 decode steps (Section~\ref{sec:e2e}).}",
              r"\label{tab:b}",
              r"\begin{tabular}{@{}lrrrrr@{}}", r"\toprule",
              r"requests & 1 & 2 & 4 & 8 & 16\\", r"\midrule"]

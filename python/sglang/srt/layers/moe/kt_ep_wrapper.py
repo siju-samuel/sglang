@@ -219,7 +219,7 @@ def _replay_routing(layer_idx: int, dispatch_output):
 
 
 def _record_routing(layer_idx: int, ids: torch.Tensor) -> None:
-    if ids.shape[0] > 64 or _RECORD["saved"]:  # decode steps only
+    if ids.shape[0] > 64 or _RECORD["saved"]:  # forwards of up to 64 tokens (almost all decode steps)
         return
     want = envs.SGLANG_TEST_KT_RECORD_ROUTING_ROWS.get()
     have = _RECORD["count"].get(layer_idx, 0)

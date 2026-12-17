@@ -30,6 +30,7 @@ if _rr:
             s_put(f"{k_}{nm}", [100 * (_RA[r][b_]["t"] - X_[r][b_]["t"]) / _RA[r][b_]["t"] for r in rx])
             s_put(f"{k_}{nm}RestPctR", [100 * (_RA[r][b_]["r"] - X_[r][b_]["r"]) / _RA[r][b_]["t"] for r in rx])
             s_put(f"{k_}{nm}Us", [1000 * (_RA[r][b_]["t"] - X_[r][b_]["t"]) / L for r in rx])  # whole step, us per layer
+            s_put(f"{k_}{nm}RestUs", [1000 * (_RA[r][b_]["r"] - X_[r][b_]["r"]) / L for r in rx])  # outside the CPU step
             _dc = [X_[r][b_]["c"] - _RA[r][b_]["c"] for r in rx]  # + = this arm's CPU step longer
             s_put(f"{k_}{nm}Cpu", _dc, pos=False)
             N[f"{k_}{nm}CpuAbsMax"] = f1(max(abs(x) for x in _dc))
@@ -66,22 +67,27 @@ if _rr:
     # at batch size 1, the part of the all-reduce's cost (whole step) that early reduction does not recover, us per
     # layer, to compare with the proxy's writes of the CPU output (t_o in the model's saving t_a + t_d - t_o)
     N["RepOneUnrecoveredUs"] = f1(float(N["RepOneArCostWholeMed"]) - float(N["RepOneEarlyUsMed"]))
+    for b_ in SBS:  # the same outside the CPU step, paired by round, at every batch size (the model: t_o - t_d)
+        k_ = f"Rep{SWORD[b_]}"
+        _ur = [1000 * (_RE[r][b_]["r"] - _RZ[r][b_]["r"]) / L for r in _rr if r in _RZ]
+        if _ur:
+            N[f"{k_}UnrecRestUs"] = sgn(st.median(_ur), 1)
+    # which batch sizes' CPU-step windows hold one short prefill in every launch (make_s.s_pf_modes)
+    _pre = [b_ for b_ in SBS if S_PFMODES.get(_RTAG, {}).get(SSL[b_].start) == "pre"]
+    N["RepPrefillBatches"] = " and ".join(str(b_) for b_ in _pre) if _pre else "none"
     # the CPU step: largest median difference of any arm from today's order, us per layer, at batch size 1 (where the
     # replay fixes every token's experts) and over all batch sizes (above 1 a token's row also depends on its index in
     # the batch, which follows the requests' arrival order)
     _w = max(_cpud) if _cpud else (0, 0, "")
     N["RepCpuDiffMax"] = f1(_w[0])
     N["RepCpuDiffOneMax"] = f1(max((d for d, b_, _ in _cpud if b_ == 1), default=0))
-    # the sentence in Limitations: at batch size 1, where the replay fixes every token's experts, early reduction's
-    # CPU step against today's, and the adaptive switch's, which runs early reduction's code there (a maximum over the
-    # rounds, so it only grows with more rounds)
-    N["RepCpuDiffSentence"] = (r"In session R, whose replay fixes every token's experts at batch size 1, early reduction's "
-                               r"CPU step there differed from today's by at most \RepOneEarlyCpuAbsMax\us{} per layer in any "
-                               r"round (\BigOneEarlyCpuMin{} to \BigOneEarlyCpuMax\us{} in session Q), but that of the adaptive "
-                               r"switch, which runs the same code there, by up to \RepOneAdaptCpuAbsMax\us, so the CPU step "
-                               r"varies between launches by that much even with the same work; with more requests the arms' "
-                               r"medians differed by up to \RepCpuDiffMax\us, against up to \BigCpuDiffMax\us{} in "
-                               r"session Q, whose routing is the model's own.")
+    # early reduction's largest median CPU-step difference from today's over the batch sizes (Appendix C: with the
+    # routing fixed the two arms' CPU steps agree), and the switch's largest gap from early reduction up to its threshold
+    # of 8, where it runs early reduction's code (the variation between launches)
+    N["RepEarlyCpuDiffAbsMax"] = f1(max(abs(float(N[f"Rep{SWORD[b_]}EarlyCpuMed"].replace("$-$", "-"))) for b_ in SBS))
+    N["RepSixteenAdaptCpuShort"] = f1(-float(N["RepSixteenAdaptCpuMed"].replace("$-$", "-")))  # + = shorter
+    N["RepAdaptEarlyGapMax"] = f1(max(abs(float(N[f"Rep{SWORD[b_]}AdaptMed"].replace("$-$", "-"))
+                                          - float(N[f"Rep{SWORD[b_]}EarlyMed"].replace("$-$", "-"))) for b_ in SBS if b_ <= 8))
     print("session R: largest median CPU-step difference (us/layer, batch, arm):", _w, "window modes:", S_PFMODES)
     # the CPU step with 40 against 24 GPU experts at batch size 1 (sessions R and Q, today's order)
     if _rb:
@@ -151,11 +157,14 @@ if _rr and len(_rr) >= int(os.environ.get("R_MIN_ROUNDS", "4")):
                 if _WHOLE else r"replayed in every arm; ")
              + f"{N['RepRoundsWord']} rounds of a Williams square. Today: today's order, ms per token "
              r"(batch size 1) or per decode step; early, switch (threshold 8), no AR: whole-step saving over today's order, "
-             r"\%, median (rounds shorter); CPU: today's CPU step, \textmu s per layer, including at 2 and 4 requests one short "
+             r"\%, median (rounds shorter); CPU: today's CPU step, \textmu s per layer, including at "
+             + f"{N['RepPrefillBatches']} requests one short "
              r"prefill per window of 128 decode steps (Section~\ref{sec:e2e}); CPU diff.: early reduction's CPU step less "
              r"today's, \textmu s per layer, median; "
              + (r"AR: today minus the arm without the MoE all-reduce, \textmu s per layer; recovered: early reduction's "
-                r"saving as a share of that cost, median over the rounds.}"
+                r"saving as a share of that cost, median over the rounds; unrecovered: early reduction less the arm without "
+                r"the all-reduce outside the CPU step, the part of the all-reduce's cost it does not recover there, median "
+                r"over the rounds; writes: the proxy's writes of the CPU output into the four GPUs, \textmu s per layer.}"
                 if _WHOLE else
                 r"early, rest: the saving outside the 94 CPU steps, \% of today's step; AR: today minus the arm without "
                 r"the MoE all-reduce, \textmu s per layer outside the CPU step; recovered: early reduction's saving "
@@ -175,6 +184,11 @@ if _rr and len(_rr) >= int(os.environ.get("R_MIN_ROUNDS", "4")):
         _rows.append(r"AR, \textmu s & " + " & ".join(N.get(f"Rep{SWORD[b_]}ArCost{_sx}Med", "--") for b_ in SBS) + r"\\")
         _rows.append(r"recovered, \% & " + " & ".join(N.get(f"Rep{SWORD[b_]}RecoverPair{_sx}Med", "--") for b_ in SBS)
                      + r"\\")
+        if _WHOLE:
+            _rows.append(r"unrecovered, \textmu s & " + " & ".join(N.get(f"Rep{SWORD[b_]}UnrecRestUs", "--") for b_ in SBS)
+                         + r"\\")
+            _rows.append(r"writes, \textmu s & " + " & ".join(N.get(f"Rep{SWORD[b_]}EarlyPushUs", "--") for b_ in SBS)
+                         + r"\\")
     _rows += [r"\bottomrule", r"\end{tabular}", r"\end{table}"]
     open(f"{P}/tab_r.tex", "w").write("\n".join(_rows) + "\n")
     _TABR_WRITTEN = True
